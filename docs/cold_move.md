@@ -91,6 +91,13 @@ destination's actual state, fence it, and reconcile any writes before returning
 service to the source. Keep the journal with the move records because it
 contains the original definition and exact file mappings.
 
+## Transfer performance
+
+The move command uses rsync over the source-to-target SSH connection.
+The transfer benchmarks cover rclone SFTP tuning, sparse images, and
+interrupted copies.
+[Transfer benchmark results](cold_move_transfer_benchmarks.md)
+
 ## Validate a pilot
 
 Use a disposable pair of compatible hosts with SELinux enforcing if that is
