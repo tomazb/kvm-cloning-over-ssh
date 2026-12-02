@@ -1,7 +1,8 @@
 """Unit tests for core KVM cloning functionality."""
 
+import asyncio
 from datetime import datetime
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -91,6 +92,23 @@ class TestSSHConnection:
         transport = SSHTransport()
         await transport.close_all()
         assert len(transport.connections) == 0
+
+    @pytest.mark.unit
+    @pytest.mark.asyncio
+    async def test_command_timeout_uses_project_error(self, monkeypatch):
+        """Python 3.10 raises asyncio.TimeoutError instead of the builtin."""
+        from kvm_clone.exceptions import TimeoutError as OperationTimeoutError
+        from kvm_clone.transport import SSHConnection
+
+        conn = SSHConnection("localhost")
+        conn.client = Mock()
+        conn.client.exec_command.return_value = (Mock(), Mock(), Mock())
+        monkeypatch.setattr(
+            asyncio, "wait_for", AsyncMock(side_effect=asyncio.TimeoutError())
+        )
+
+        with pytest.raises(OperationTimeoutError):
+            await conn.execute_command("fixture", timeout=1)
 
 
 class TestCloningLogic:

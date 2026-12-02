@@ -179,7 +179,7 @@ class SSHConnection:
 
             return (stdout_data.decode("utf-8"), stderr_data.decode("utf-8"), exit_code)
 
-        except TimeoutError:
+        except asyncio.TimeoutError:
             logger.error(
                 f"Command execution timed out on {self.host}",
                 host=self.host,
