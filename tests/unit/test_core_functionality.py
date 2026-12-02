@@ -1,8 +1,10 @@
 """Unit tests for core KVM cloning functionality."""
 
-import pytest
-from unittest.mock import AsyncMock, patch
+import asyncio
 from datetime import datetime
+from unittest.mock import AsyncMock, Mock, patch
+
+import pytest
 
 from kvm_clone.client import KVMCloneClient
 from kvm_clone.models import CloneOptions, VMInfo, VMState
@@ -91,6 +93,23 @@ class TestSSHConnection:
         await transport.close_all()
         assert len(transport.connections) == 0
 
+    @pytest.mark.unit
+    @pytest.mark.asyncio
+    async def test_command_timeout_uses_project_error(self, monkeypatch):
+        """Python 3.10 raises asyncio.TimeoutError instead of the builtin."""
+        from kvm_clone.exceptions import TimeoutError as OperationTimeoutError
+        from kvm_clone.transport import SSHConnection
+
+        conn = SSHConnection("localhost")
+        conn.client = Mock()
+        conn.client.exec_command.return_value = (Mock(), Mock(), Mock())
+        monkeypatch.setattr(
+            asyncio, "wait_for", AsyncMock(side_effect=asyncio.TimeoutError())
+        )
+
+        with pytest.raises(OperationTimeoutError):
+            await conn.execute_command("fixture", timeout=1)
+
 
 class TestCloningLogic:
     """Test VM cloning logic."""
@@ -101,8 +120,8 @@ class TestCloningLogic:
     async def test_clone_preparation(self, temp_clone_config):
         """Test clone preparation steps."""
         from kvm_clone.cloner import VMCloner
-        from kvm_clone.transport import SSHTransport
         from kvm_clone.libvirt_wrapper import LibvirtWrapper
+        from kvm_clone.transport import SSHTransport
 
         transport = SSHTransport()
         libvirt = LibvirtWrapper()
@@ -136,7 +155,7 @@ class TestCloningLogic:
     @pytest.mark.unit
     def test_exception_handling(self):
         """Test custom exception creation."""
-        from kvm_clone.exceptions import VMNotFoundError, ConfigurationError
+        from kvm_clone.exceptions import ConfigurationError, VMNotFoundError
 
         vm_error = VMNotFoundError("test-vm", "localhost")
         assert vm_error.vm_name == "test-vm"
