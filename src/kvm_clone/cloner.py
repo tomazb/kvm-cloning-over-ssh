@@ -679,7 +679,7 @@ class VMCloner:
             # scp source:path dest:path
             async with self.transport.connect(source_host) as source_conn:
                 scp_cmd = (
-                    f"scp -P {dest_port} -o StrictHostKeyChecking=no "
+                    f"scp -P {dest_port} -o StrictHostKeyChecking=yes "
                     f"{shlex.quote(source_path)} "
                     f"{shlex.quote(dest_user)}@{shlex.quote(dest_host)}:{shlex.quote(dest_path)}"
                 )

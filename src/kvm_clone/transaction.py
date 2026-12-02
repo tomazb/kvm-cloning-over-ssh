@@ -14,6 +14,7 @@ from datetime import datetime
 from enum import Enum
 from typing import List, Optional, Dict, Any, Callable, Awaitable
 
+from .exceptions import TransferError
 from .logging import logger
 from .transport import SSHConnection
 
@@ -378,7 +379,13 @@ class CloneTransaction:
 
         async with self.transport.connect(host) as conn:
             cmd = CommandBuilder.move_file(src, dst)
-            await conn.execute_command(cmd)
+            _, stderr, exit_code = await conn.execute_command(cmd)
+            if exit_code != 0:
+                raise TransferError(
+                    f"Could not publish disk {dst} (exit {exit_code}): {stderr.strip()}",
+                    host,
+                    host,
+                )
 
     async def _cleanup_staging_dir(self) -> None:
         """Clean up staging directory."""

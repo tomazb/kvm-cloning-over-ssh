@@ -6,6 +6,7 @@ import pytest
 from unittest.mock import Mock, AsyncMock
 from datetime import datetime
 
+from src.kvm_clone.exceptions import TransferError
 from src.kvm_clone.transaction import (
     CloneTransaction,
     ResourceType,
@@ -18,11 +19,11 @@ from src.kvm_clone.transaction import (
 def mock_transport():
     """Create a mock SSH transport."""
     transport = Mock()
-    transport.connect = AsyncMock()
+    transport.connect = Mock()
 
     # Create a mock connection
     mock_conn = AsyncMock()
-    mock_conn.execute_command = AsyncMock(return_value="")
+    mock_conn.execute_command = AsyncMock(return_value=("", "", 0))
     mock_conn.__aenter__ = AsyncMock(return_value=mock_conn)
     mock_conn.__aexit__ = AsyncMock(return_value=None)
 
@@ -239,7 +240,7 @@ async def test_custom_staging_dir(mock_transport):
 async def test_temp_disk_move_on_commit(mock_transport):
     """Test that temporary disks are moved to final location on commit."""
     mock_conn = AsyncMock()
-    mock_conn.execute_command = AsyncMock(return_value="")
+    mock_conn.execute_command = AsyncMock(return_value=("", "", 0))
     mock_conn.__aenter__ = AsyncMock(return_value=mock_conn)
     mock_conn.__aexit__ = AsyncMock(return_value=None)
     mock_transport.connect.return_value = mock_conn
@@ -300,3 +301,25 @@ def test_transaction_log_to_dict():
     assert len(log_dict["resources"]) == 1
     # cleanup_func should be removed
     assert "cleanup_func" not in log_dict["resources"][0]
+
+
+@pytest.mark.asyncio
+async def test_failed_disk_publish_cannot_commit(mock_transport):
+    conn = mock_transport.connect.return_value
+    conn.execute_command.side_effect = [
+        ("", "Permission denied", 1),
+        ("", "", 0),
+    ]
+    txn = CloneTransaction("failed-publish-fixture", mock_transport)
+    txn.register_disk(
+        "/tmp/staging/disk.qcow2",
+        "host1",
+        is_temporary=True,
+        final_path="/var/lib/libvirt/images/disk.qcow2",
+    )
+
+    with pytest.raises(TransferError, match="Permission denied"):
+        await txn.commit()
+
+    assert txn.committed is False
+    assert txn.rolled_back is True
