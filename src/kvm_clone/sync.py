@@ -386,7 +386,7 @@ class VMSynchronizer:
         """Create a checkpoint/snapshot before synchronization."""
         try:
             # Validate inputs
-            host = SecurityValidator.validate_hostname(host)
+            host = SecurityValidator.validate_ssh_hostname(host)
             vm_name = SecurityValidator.validate_vm_name(vm_name)
 
             async with self.transport.connect(host) as conn:

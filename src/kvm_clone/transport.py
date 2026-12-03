@@ -108,7 +108,9 @@ class SSHConnection:
             self.client = paramiko.SSHClient()
             # Use secure host key policy instead of AutoAddPolicy
             self.client.set_missing_host_key_policy(
-                SSHSecurity.get_known_hosts_policy()
+                SSHSecurity.get_known_hosts_policy().for_endpoint(
+                    self.host_alias, self.host, self.port
+                )
             )
 
             # Prepare connection parameters - type as Any to handle dynamic kwargs

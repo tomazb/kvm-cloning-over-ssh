@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import shlex
+from copy import copy
 from ipaddress import IPv6Address
 from pathlib import Path
 from typing import Any
@@ -349,6 +350,7 @@ class KnownHostsPolicy(paramiko.MissingHostKeyPolicy):
             Path.home() / ".ssh" / "known_hosts"
         )
         self._trusted_hosts: set = trusted_hosts or set()
+        self._trusted_endpoint: str | None = None
         self._host_keys = paramiko.HostKeys()
 
         # Load known hosts file if it exists
@@ -359,6 +361,15 @@ class KnownHostsPolicy(paramiko.MissingHostKeyPolicy):
             except OSError:
                 # File exists but couldn't be read - continue with empty keys
                 pass
+
+    def for_endpoint(self, alias: str, host: str, port: int) -> KnownHostsPolicy:
+        """Scope alias-based trust to one resolved Paramiko connection."""
+        alias_key = alias if port == 22 else f"[{alias}]:{port}"
+        if alias not in self._trusted_hosts and alias_key not in self._trusted_hosts:
+            return self
+        policy = copy(self)
+        policy._trusted_endpoint = host if port == 22 else f"[{host}]:{port}"
+        return policy
 
     def missing_host_key(
         self, client: paramiko.SSHClient, hostname: str, key: paramiko.PKey
@@ -390,6 +401,9 @@ class KnownHostsPolicy(paramiko.MissingHostKeyPolicy):
                     f"Host key mismatch for {hostname}! "
                     f"This could indicate a man-in-the-middle attack."
                 )
+
+        if hostname == self._trusted_endpoint:
+            return
 
         # Host not found - reject by default
         raise paramiko.SSHException(

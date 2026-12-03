@@ -1,13 +1,19 @@
 """Verify the SSH endpoints used by Paramiko, libvirt and rsync."""
 
 import shlex
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import parse_qs, urlsplit
 
+import paramiko
 import pytest
 
 from kvm_clone.libvirt_wrapper import LibvirtWrapper
+from kvm_clone.security import SSHSecurity
+from kvm_clone.sync import VMSynchronizer
 from kvm_clone.transport import SSHTransport
 
 
@@ -90,5 +96,61 @@ async def test_rsync_uses_resolved_receiver_with_strict_host_keys(
             "operator@storage.example.test:/target disk",
         ]
         assert str(ssh_files) not in shell
+    finally:
+        await transport.close_all()
+
+
+@pytest.mark.asyncio
+async def test_session_trust_is_scoped_to_the_requested_alias(
+    ssh_files: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(SSHSecurity, "_policy", None)
+    SSHSecurity.add_trusted_host("storage_target")
+    client = MagicMock()
+    monkeypatch.setattr("kvm_clone.transport.paramiko.SSHClient", lambda: client)
+    transport = SSHTransport()
+    key_name = "[storage.example.test]:2222"
+    key = MagicMock(spec=paramiko.PKey)
+    key.get_name.return_value = "ssh-rsa"
+    try:
+        async with transport.connect("storage_target"):
+            policy = client.set_missing_host_key_policy.call_args.args[0]
+            policy.missing_host_key(client, key_name, key)
+            with pytest.raises(paramiko.SSHException, match="not found"):
+                SSHSecurity.get_known_hosts_policy().missing_host_key(
+                    client, key_name, key
+                )
+            known = MagicMock(spec=paramiko.PKey)
+            known.get_name.return_value = "ssh-rsa"
+            policy._host_keys.add(key_name, "ssh-rsa", known)
+            with pytest.raises(paramiko.SSHException, match="Host key mismatch"):
+                policy.missing_host_key(client, key_name, key)
+    finally:
+        await transport.close_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host", ["storage_target", "2001:db8::8"])
+async def test_checkpoint_accepts_the_sync_endpoint(
+    host: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transport = SSHTransport()
+    execute = AsyncMock(return_value=("", "", 0))
+
+    @asynccontextmanager
+    async def connect(endpoint: str) -> AsyncIterator[SimpleNamespace]:
+        assert endpoint == host
+        yield SimpleNamespace(execute_command=execute)
+
+    monkeypatch.setattr(transport, "connect", connect)
+    try:
+        await VMSynchronizer(transport, LibvirtWrapper())._create_checkpoint(
+            host, "guest"
+        )
+        assert shlex.split(execute.await_args.args[0])[:3] == [
+            "virsh",
+            "snapshot-create-as",
+            "guest",
+        ]
     finally:
         await transport.close_all()
