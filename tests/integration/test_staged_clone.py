@@ -1,5 +1,6 @@
 """Run staged clone through its real CLI using local filesystem fixtures."""
 
+import asyncio
 import re
 import shlex
 import shutil
@@ -43,6 +44,9 @@ class CloneFixture:
         self.definitions = 0
 
     async def execute(self, command: str) -> tuple[str, str, int]:
+        return await asyncio.to_thread(self._execute, command)
+
+    def _execute(self, command: str) -> tuple[str, str, int]:
         argv = shlex.split(command)
         if argv[0] == "df":
             assert argv[-1] == str(self.pool)
