@@ -83,6 +83,7 @@ class VMCloner:
                 try:
                     operation_id = str(uuid.UUID(clone_options.resume))
                 except ValueError as exc:
+                    operation_id = ""
                     raise ValidationError(
                         "Resume requires a valid clone operation ID"
                     ) from exc

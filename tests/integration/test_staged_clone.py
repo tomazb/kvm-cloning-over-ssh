@@ -63,8 +63,10 @@ class CloneFixture:
             assert destination.parent.parent == self.pool
             assert "--partial-dir=.rsync-partial" in argv
             receiver = next(flag for flag in argv if flag.startswith("--rsync-path="))
-            assert shlex.split(receiver.split("=", 1)[1])[-1] == "rsync"
+            receiver_argv = shlex.split(receiver.split("=", 1)[1])
+            assert receiver_argv[-1] == "rsync"
             assert ".data.lock" in receiver
+            Path(receiver_argv[-2]).touch()
             self.copies.append(disk.name)
             if self.fail_once == disk.name:
                 self.fail_once = None
@@ -294,3 +296,33 @@ async def test_remote_lock_releases_its_channel_on_error() -> None:
     ]
     stdout.channel.close.assert_called_once()
     stdin.close.assert_called_once()
+
+
+def test_staged_rejects_network_config(
+    clone_fixture: CloneFixture, tmp_path: Path
+) -> None:
+    network_config = tmp_path / "net.yaml"
+    network_config.write_text("bridges: {}\n")
+    result = clone_fixture.invoke("--staged", "--network-config", str(network_config))
+    assert result.exit_code == 1
+    assert "Staged clones do not support custom network_config" in result.output
+    assert not list(clone_fixture.pool.iterdir())
+    assert not clone_fixture.copies
+
+
+def test_invalid_resume_id_does_not_emit_operation_id(
+    clone_fixture: CloneFixture,
+) -> None:
+    result = clone_fixture.invoke("--resume", "not-a-uuid")
+    assert result.exit_code == 1
+    assert "Resume requires a valid clone operation ID" in result.output
+    assert "Clone operation ID:" not in result.output
+
+
+def test_staged_clone_removes_receiver_lock_after_publish(
+    clone_fixture: CloneFixture,
+) -> None:
+    result = clone_fixture.invoke("--staged")
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert not list(clone_fixture.pool.glob("*.data.lock"))
+    assert not (clone_fixture.pool / "guest_clone" / ".kvm-clone.json.tmp").exists()

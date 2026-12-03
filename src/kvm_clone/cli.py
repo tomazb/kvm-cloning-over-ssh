@@ -228,7 +228,7 @@ def clone(
                     if dry_run and result.success:
                         click.echo(f"{SUCCESS_MARKER} Staged clone preflight passed")
                         return
-                    if not dry_run:
+                    if not dry_run and result.operation_id:
                         click.echo(f"Clone operation ID: {result.operation_id}")
 
                 if result.success:

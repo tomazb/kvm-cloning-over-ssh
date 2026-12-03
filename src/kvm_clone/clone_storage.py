@@ -185,13 +185,15 @@ async def write_manifest(
     target: SSHConnection, stage: str, plan: dict[str, object], xml: str
 ) -> None:
     await run(target, "mkdir", "-m", "0700", "--", stage)
+    tmp_path = f"{stage}/{MANIFEST}.tmp"
+    final_path = f"{stage}/{MANIFEST}"
     data = shlex.quote(json.dumps({"plan": plan, "xml": xml}))
-    path = shlex.quote(f"{stage}/{MANIFEST}")
     _, stderr, status = await target.execute_command(
-        f"umask 077; printf '%s' {data} > {path}"
+        f"umask 077; printf '%s' {data} > {shlex.quote(tmp_path)}"
     )
     if status != 0:
         raise ValidationError(f"Could not write clone manifest: {stderr.strip()}")
+    await run(target, "mv", "-f", "--", tmp_path, final_path)
     await run(target, "sync", "-f", "--", stage)
 
 
@@ -258,6 +260,8 @@ async def clone_staged(
     """Stage verified disk files and publish them before defining the guest."""
     if options.force:
         raise ValidationError("Staged clones require a free destination name")
+    if options.network_config:
+        raise ValidationError("Staged clones do not support custom network_config")
     SecurityValidator.validate_vm_name(vm_name)
     SecurityValidator.validate_vm_name(new_name)
 
@@ -400,6 +404,7 @@ async def clone_staged(
                             f"Destination storage appeared during clone: {final}"
                         )
                     await read_manifest(target, final, plan)
+                await run(target, "rm", "-f", "--", receiver_lock)
 
             if await exists(target, "/sys/fs/selinux/enforce"):
                 await run(target, "restorecon", "-RF", "--", final)
