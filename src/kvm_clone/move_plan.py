@@ -110,7 +110,9 @@ def macs(root: ET.Element) -> set[str]:
     }
 
 
-def check_conflicts(target: Host, config: ET.Element) -> None:
+def check_conflicts(
+    target: Host, config: ET.Element, *, match_name: bool = True
+) -> None:
     name = config.findtext("name")
     uid = config.findtext("uuid")
     assigned = macs(config)
@@ -122,7 +124,7 @@ def check_conflicts(target: Host, config: ET.Element) -> None:
     )
     for existing in sorted(uuids):
         other = read_xml(target.virsh("dumpxml", "--domain", existing))
-        if other.findtext("name") == name:
+        if match_name and other.findtext("name") == name:
             raise MoveError(
                 f"Destination already has a domain with the name or UUID of {name}"
             )
@@ -485,6 +487,7 @@ def build_plan(
             )
     source.output("rsync", "--version")
     target.output("rsync", "--version")
+    target.output("qemu-img", "--version")
     if target.exists("/sys/fs/selinux/enforce"):
         target.run("restorecon", "-n", directory)
     return MovePlan(

@@ -75,6 +75,7 @@ class TwoHosts:
         self.target.path("/var/tmp").mkdir(parents=True)
         self.target.path(POOL).mkdir(parents=True)
         self.target.path("/sys/class/net/br-target/bridge").mkdir(parents=True)
+        self.target_has_qemu_img = True
         self.copy_failure: str | None = None
         self.corrupt_file: str | None = None
         self.publish_failure = False
@@ -139,6 +140,10 @@ class TwoHosts:
             return subprocess.CompletedProcess(
                 args, 0, f"Avail\n{self.available}\n", ""
             )
+        if args == ("qemu-img", "--version"):
+            if host is self.target and not self.target_has_qemu_img:
+                raise MoveError("qemu-img is unavailable on the destination")
+            return subprocess.CompletedProcess(args, 0, "qemu-img fixture", "")
         if command == "qemu-img" and args[-2] == "qcow2":
             result = subprocess.run(
                 [*args[:-1], str(host.path(args[-1]))],
@@ -505,3 +510,32 @@ def test_actual_qcow2_images_are_inspected_and_checked(hosts, tmp_path, overlay)
         target_image = hosts.target.path(f"{POOL}/guest-{GUEST_ID}/vda.qcow2")
         assert original.read_bytes() == target_image.read_bytes()
         assert any(call[:2] == ("qemu-img", "check") for call in hosts.target.calls)
+
+
+@pytest.mark.integration
+def test_missing_destination_qemu_img_keeps_source_defined(hosts, tmp_path):
+    hosts.target_has_qemu_img = False
+    journal = tmp_path / "move.json"
+    result = hosts.move("--journal", str(journal))
+    assert result.exit_code == 1
+    assert "qemu-img is unavailable on the destination" in result.output
+    assert hosts.source.domain == ORIGINAL_XML
+    assert not journal.exists()
+    assert not hosts.copies
+
+
+@pytest.mark.integration
+def test_rollback_allows_unrelated_destination_name_collision(hosts, tmp_path):
+    journal = tmp_path / "move.json"
+    hosts.copy_failure = SOURCE_DISKS[1]
+    result = hosts.move("--journal", str(journal))
+    assert result.exit_code == 1, result.output
+    assert hosts.source.domain is None
+    other = ORIGINAL_XML.replace(GUEST_ID, "412ec8d4-8b78-43c2-9d4c-e6ef63b16bd9")
+    other = other.replace(MAC, "52:54:00:00:00:01")
+    hosts.target.domain = other
+
+    result = hosts.recover(journal, "--rollback")
+    assert result.exit_code == 0, result.output
+    assert hosts.source.domain == ORIGINAL_XML
+    assert hosts.target.domain == other

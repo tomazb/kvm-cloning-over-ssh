@@ -140,7 +140,7 @@ def show_plan(ctx: click.Context, plan: MovePlan) -> None:
 )
 @click.option(
     "--journal",
-    type=click.Path(dir_okay=False, path_type=Path),
+    type=click.Path(dir_okay=False),
     help="Path for a new recovery journal.",
 )
 @click.pass_context
@@ -156,7 +156,7 @@ def move(
     map_bridge: tuple[str, ...],
     timeout: int,
     transfer_timeout: int,
-    journal: Path | None,
+    journal: str | None,
 ) -> None:
     """Move a shut-off VM between libvirt hosts and preserve its identity."""
     try:
@@ -173,7 +173,8 @@ def move(
             show_plan(ctx, plan)
             return
         state = new_move(plan)
-        path = (journal or default_journal(state.operation)).expanduser().absolute()
+        path = Path(journal) if journal else default_journal(state.operation)
+        path = path.expanduser().absolute()
         with lock_journal(path):
             write_journal(path, state, create=True)
             click.echo(f"Move journal {path}", err=True)
@@ -194,20 +195,21 @@ def move(
 
 
 @click.command("move-recover")
-@click.argument("journal", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.argument("journal", type=click.Path(exists=True, dir_okay=False))
 @click.option(
     "--rollback", is_flag=True, help="Restore the source before destination definition."
 )
 @click.pass_context
-def move_recover(ctx: click.Context, journal: Path, rollback: bool) -> None:
+def move_recover(ctx: click.Context, journal: str, rollback: bool) -> None:
     """Resume a move from its journal or restore the source before cutover."""
+    path = Path(journal)
     try:
-        with lock_journal(journal):
-            state = read_journal(journal)
+        with lock_journal(path):
+            state = read_journal(path)
             if rollback:
-                rollback_move(journal, state)
+                rollback_move(path, state)
             else:
-                resume_move(journal, state)
+                resume_move(path, state)
     except (KVMCloneError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
     emit(

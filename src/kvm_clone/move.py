@@ -351,7 +351,7 @@ def rollback_move(path: Path, state: MoveState) -> None:
             "The source move lock is missing or belongs to another operation"
         )
 
-    check_conflicts(target, read_xml(plan.target_xml))
+    check_conflicts(target, read_xml(plan.target_xml), match_name=False)
     set_phase(path, state, "rolling_back")
     if plan.uuid not in source.domain_uuids():
         source.virsh("define", "--validate", "/dev/stdin", input_text=plan.source_xml)
