@@ -69,6 +69,22 @@ def _attached_cdroms(root: ET.Element) -> list[str]:
     return targets
 
 
+def _video_models(root: ET.Element) -> list[str]:
+    return [
+        model_type
+        for model in root.findall("./devices/video/model")
+        if (model_type := (model.get("type") or "").strip())
+    ]
+
+
+def _describe_cpu(cpu: ET.Element | None) -> str:
+    if cpu is None:
+        return "<default>"
+    mode = cpu.get("mode", "custom")
+    model_text = (cpu.findtext("model") or "").strip()
+    return f"{mode} ({model_text})" if model_text else mode
+
+
 def show_plan(ctx: click.Context, plan: MovePlan) -> None:
     files = [
         {
@@ -102,13 +118,42 @@ def show_plan(ctx: click.Context, plan: MovePlan) -> None:
     target_machine = target_os.get("machine") if target_os is not None else None
     source_emulator = (source_root.findtext("./devices/emulator") or "").strip() or None
     target_emulator = (target_root.findtext("./devices/emulator") or "").strip() or None
-    cpu = target_root.find("cpu")
-    cpu_mode = cpu.get("mode", "custom") if cpu is not None else None
+    source_cpu = source_root.find("cpu")
+    target_cpu = target_root.find("cpu")
+    cpu_mode = target_cpu.get("mode", "custom") if target_cpu is not None else None
+    source_cpu_mode = (
+        source_cpu.get("mode", "custom") if source_cpu is not None else None
+    )
+    cpu_changed = (
+        ET.tostring(source_cpu, encoding="unicode") if source_cpu is not None else None
+    ) != (
+        ET.tostring(target_cpu, encoding="unicode") if target_cpu is not None else None
+    )
+    source_video_models = _video_models(source_root)
+    target_video_models = _video_models(target_root)
     remaining_cdroms = set(_attached_cdroms(target_root))
     ejected_cdroms = [
         dev for dev in _attached_cdroms(source_root) if dev not in remaining_cdroms
     ]
     estimated = sum(max(4096, item.allocated) for item in plan.files)
+
+    cpu_line: str | None = None
+    if cpu_changed and cpu_mode is not None:
+        source_desc = _describe_cpu(source_cpu)
+        if source_cpu_mode == cpu_mode:
+            cpu_line = f"CPU mode: {source_desc} -> {cpu_mode} (reset for destination)"
+        elif cpu_mode == "host-passthrough":
+            cpu_line = f"CPU mode: {source_desc} -> host-passthrough (compatibility check skipped)"
+        else:
+            cpu_line = f"CPU mode: {source_desc} -> {cpu_mode}"
+    elif cpu_mode == "host-passthrough":
+        cpu_line = "CPU mode: host-passthrough (compatibility check skipped)"
+
+    video_line: str | None = None
+    if target_video_models and target_video_models != source_video_models:
+        before = ", ".join(source_video_models) if source_video_models else "<default>"
+        video_line = f"Video models: {before} -> {', '.join(target_video_models)}"
+
     lines = [
         f"Plan for {plan.name} ({plan.uuid}) from {plan.source} to {plan.destination}",
         f"Estimated allocated bytes {estimated} of {plan.available} available",
@@ -122,11 +167,8 @@ def show_plan(ctx: click.Context, plan: MovePlan) -> None:
             if target_emulator and target_emulator != source_emulator
             else []
         ),
-        *(
-            ["CPU mode: host-passthrough (compatibility check skipped)"]
-            if cpu_mode == "host-passthrough"
-            else []
-        ),
+        *([cpu_line] if cpu_line is not None else []),
+        *([video_line] if video_line is not None else []),
         *([f"Ejected CD-ROMs: {', '.join(ejected_cdroms)}"] if ejected_cdroms else []),
         *(f"  {item['source']} -> {item['destination']}" for item in files),
         *(f"  {nic['type']} {nic['source']} ({nic['mac']})" for nic in nics),
@@ -144,6 +186,7 @@ def show_plan(ctx: click.Context, plan: MovePlan) -> None:
             "emulator": target_emulator,
             "cpu_mode": cpu_mode,
             "ejected_cdroms": ejected_cdroms,
+            "video_models": target_video_models,
             "available_bytes": plan.available,
             "estimated_bytes": estimated,
             "files": files,
@@ -192,6 +235,16 @@ def show_plan(ctx: click.Context, plan: MovePlan) -> None:
     help="Override the destination emulator binary path, or pass 'auto'.",
 )
 @click.option(
+    "--cpu-mode",
+    type=click.Choice(["host-passthrough", "host-model"]),
+    help="Reset destination CPU mode for a cold boot (for example across CPU vendors).",
+)
+@click.option(
+    "--video",
+    type=click.Choice(["virtio", "vga", "qxl", "bochs", "none"]),
+    help="Override destination video device model types (for example cirrus to virtio).",
+)
+@click.option(
     "--timeout",
     type=click.IntRange(min=1),
     default=120,
@@ -225,6 +278,8 @@ def move(
     eject_cdrom: bool,
     machine_type: str | None,
     emulator: str | None,
+    cpu_mode: str | None,
+    video: str | None,
     timeout: int,
     transfer_timeout: int,
     journal: str | None,
@@ -243,6 +298,8 @@ def move(
             eject_cdrom=eject_cdrom,
             machine_type=machine_type,
             emulator=emulator,
+            cpu_mode=cpu_mode,
+            video=video,
         )
         if dry_run:
             show_plan(ctx, plan)

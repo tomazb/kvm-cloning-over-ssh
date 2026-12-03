@@ -62,9 +62,13 @@ unchanged.
 Use `--map-network SOURCE=DEST` for libvirt networks. The dry run checks that a
 mapped network is active and that any referenced portgroup exists. Pass
 `--allow-host-passthrough` to move `host-passthrough` guests between compatible
-hosts, `--eject-cdrom` to detach CD-ROM media on the destination,
-`--machine-type` to switch to a supported machine version in the same chipset
-family (for example `pc-q35-rhel9.8.0` to `pc-q35-rhel9.6.0`), and
+hosts, `--cpu-mode` (`host-passthrough` or `host-model`) to reset the CPU
+definition on cold moves across CPU vendors (such as AMD to Intel),
+`--eject-cdrom` to detach CD-ROM media on the destination, `--machine-type` to
+switch to a supported machine version in the same chipset family (for example
+`pc-q35-rhel9.8.0` to `pc-q35-rhel9.6.0` or `pc-i440fx-rhel7.6.0` to
+`pc-i440fx-rhel10.0.0`), `--video` (`virtio`, `vga`, `qxl`, `bochs`, or `none`)
+when the destination removes a legacy display model such as `cirrus`, and
 `--emulator` (`PATH` or `auto`) when the destination uses a different QEMU binary
 path.
 

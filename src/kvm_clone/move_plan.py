@@ -13,6 +13,9 @@ from xml.etree import ElementTree as ET
 from .move_host import Host, MoveError, absolute_path
 from .security import SecurityValidator
 
+CPU_MODE_OVERRIDES = frozenset({"host-passthrough", "host-model"})
+VIDEO_MODELS = frozenset({"virtio", "vga", "qxl", "bochs", "none"})
+
 
 @dataclass(frozen=True)
 class MoveFile:
@@ -231,6 +234,165 @@ def _set_emulator(root: ET.Element, path: str) -> None:
     emulator.text = path
 
 
+def _apply_cpu_mode(root: ET.Element, mode: str) -> None:
+    cpu = root.find("cpu")
+    if cpu is None:
+        cpu = ET.SubElement(root, "cpu")
+    for tag in ("model", "vendor", "feature"):
+        for child in list(cpu.findall(tag)):
+            cpu.remove(child)
+    cpu.attrib.clear()
+    cpu.set("mode", mode)
+
+
+def _supported_video_models(target_caps: ET.Element) -> set[str] | None:
+    video_caps = target_caps.find("./devices/video")
+    if video_caps is None:
+        return None
+    if video_caps.get("supported") == "no":
+        return set()
+    enum = video_caps.find("./enum[@name='modelType']")
+    if enum is None:
+        return None
+    return {
+        (value.text or "").strip()
+        for value in enum.findall("value")
+        if (value.text or "").strip()
+    }
+
+
+def _check_and_update_video(
+    target: Host,
+    target_caps: ET.Element,
+    root: ET.Element,
+    video: str | None,
+) -> None:
+    supported = _supported_video_models(target_caps)
+    if video is not None:
+        if video not in VIDEO_MODELS:
+            raise MoveError(f"Unsupported video model: {video!r}")
+        if supported is not None and video not in supported:
+            raise MoveError(
+                f"{target.endpoint}: destination does not support video model {video!r}"
+            )
+        for video_elem in root.findall("./devices/video"):
+            model = video_elem.find("model")
+            if model is None:
+                model = ET.SubElement(video_elem, "model")
+            if model.get("type") == video:
+                continue
+            preserved = {
+                key: value
+                for key in ("heads", "primary")
+                if (value := model.get(key)) is not None
+            }
+            model.attrib.clear()
+            model.set("type", video)
+            for key, value in preserved.items():
+                model.set(key, value)
+            for parent in (model, video_elem):
+                for accel in list(parent.findall("acceleration")):
+                    parent.remove(accel)
+        return
+
+    if supported is None:
+        return
+    for model in root.findall("./devices/video/model"):
+        model_type = (model.get("type") or "").strip()
+        if model_type and model_type not in supported:
+            raise MoveError(
+                f"{target.endpoint}: destination does not support video model {model_type!r} "
+                "(pass --video to override)"
+            )
+
+
+def _check_cpu(
+    source: Host,
+    target: Host,
+    root: ET.Element,
+    target_caps: ET.Element,
+    source_args: tuple[str, ...],
+    target_args: tuple[str, ...],
+    source_emulator: str | None,
+    target_emulator: str | None,
+    *,
+    allow_host_passthrough: bool,
+    cpu_mode: str | None,
+) -> None:
+    if cpu_mode is not None:
+        if cpu_mode not in CPU_MODE_OVERRIDES:
+            raise MoveError(f"Unsupported CPU mode override: {cpu_mode!r}")
+        cpu_caps = target_caps.find("./cpu")
+        if (
+            cpu_caps is not None
+            and cpu_caps.find(f"./mode[@name={cpu_mode!r}][@supported='yes']") is None
+        ):
+            raise MoveError(
+                f"{target.endpoint}: destination does not support {cpu_mode} CPU mode"
+            )
+        _apply_cpu_mode(root, cpu_mode)
+        return
+
+    cpu = root.find("cpu")
+    if cpu is None:
+        return
+    mode = cpu.get("mode", "custom")
+    if mode == "host-passthrough":
+        if not allow_host_passthrough:
+            raise MoveError(
+                "Host-passthrough CPUs require an explicit portable CPU configuration "
+                "(or pass --allow-host-passthrough)"
+            )
+        cpu_caps = target_caps.find("./cpu")
+        if (
+            cpu_caps is not None
+            and cpu_caps.find("./mode[@name='host-passthrough'][@supported='yes']")
+            is None
+        ):
+            raise MoveError(
+                f"{target.endpoint}: destination does not support host-passthrough CPU mode"
+            )
+        return
+    if mode == "host-model":
+        caps = read_xml(
+            source.virsh(
+                "domcapabilities",
+                *source_args,
+                *(("--emulatorbin", source_emulator) if source_emulator else ()),
+            )
+        )
+        host_model = caps.find("./cpu/mode[@name='host-model'][@supported='yes']")
+        if host_model is None or host_model.find("model") is None:
+            raise MoveError("Cannot determine the source host CPU model from libvirt")
+        guest_cpu = ET.Element("cpu", mode="custom", match="exact")
+        guest_cpu.extend(
+            deepcopy(child)
+            for child in host_model
+            if child.tag in {"model", "vendor", "feature"}
+        )
+        required_features = {
+            child.get("name"): child for child in cpu.findall("feature")
+        }
+        for child in guest_cpu.findall("feature"):
+            if child.get("name") in required_features:
+                guest_cpu.remove(child)
+        guest_cpu.extend(deepcopy(child) for child in required_features.values())
+        cpu = guest_cpu
+    elif mode != "custom":
+        raise MoveError(f"Unsupported guest CPU mode {mode!r}")
+    if cpu.find("model") is not None:
+        target.virsh(
+            "hypervisor-cpu-compare",
+            "/dev/stdin",
+            "--error",
+            *target_args,
+            *(("--emulator", target_emulator) if target_emulator else ()),
+            input_text=ET.tostring(cpu, encoding="unicode"),
+        )
+    elif mode == "custom" and cpu.findall("feature"):
+        raise MoveError("CPU features without an explicit CPU model cannot be compared")
+
+
 def check_hypervisor(
     source: Host,
     target: Host,
@@ -239,6 +401,8 @@ def check_hypervisor(
     allow_host_passthrough: bool = False,
     machine_type: str | None = None,
     emulator: str | None = None,
+    cpu_mode: str | None = None,
+    video: str | None = None,
 ) -> None:
     os_type = root.find("./os/type")
     if os_type is None or os_type.text != "hvm" or root.get("type") != "kvm":
@@ -250,17 +414,18 @@ def check_hypervisor(
     if machine_type is not None:
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}", machine_type):
             raise MoveError(f"Invalid machine type: {machine_type!r}")
-        source_family = _machine_family(source_machine)
-        target_family = _machine_family(machine_type)
-        if (
-            source_family is not None
-            and target_family is not None
-            and source_family != target_family
-        ):
-            raise MoveError(
-                f"Cannot switch machine chipset family from {source_machine!r} to "
-                f"{machine_type!r}; convert guest controllers and PCI addresses before moving"
-            )
+        if machine_type != source_machine:
+            source_family = _machine_family(source_machine)
+            target_family = _machine_family(machine_type)
+            if (
+                source_family is None
+                or target_family is None
+                or source_family != target_family
+            ):
+                raise MoveError(
+                    f"Cannot switch machine chipset family from {source_machine!r} to "
+                    f"{machine_type!r}; convert guest controllers and PCI addresses before moving"
+                )
         target_machine = machine_type
         os_type.set("machine", target_machine)
     else:
@@ -321,64 +486,19 @@ def check_hypervisor(
             else:
                 raise
 
-    cpu = root.find("cpu")
-    if cpu is None:
-        return
-    mode = cpu.get("mode", "custom")
-    if mode == "host-passthrough":
-        if not allow_host_passthrough:
-            raise MoveError(
-                "Host-passthrough CPUs require an explicit portable CPU configuration "
-                "(or pass --allow-host-passthrough)"
-            )
-        cpu_caps = target_caps.find("./cpu")
-        if (
-            cpu_caps is not None
-            and cpu_caps.find("./mode[@name='host-passthrough'][@supported='yes']")
-            is None
-        ):
-            raise MoveError(
-                f"{target.endpoint}: destination does not support host-passthrough CPU mode"
-            )
-        return
-    if mode == "host-model":
-        caps = read_xml(
-            source.virsh(
-                "domcapabilities",
-                *source_args,
-                *(("--emulatorbin", source_emulator) if source_emulator else ()),
-            )
-        )
-        host_model = caps.find("./cpu/mode[@name='host-model'][@supported='yes']")
-        if host_model is None or host_model.find("model") is None:
-            raise MoveError("Cannot determine the source host CPU model from libvirt")
-        guest_cpu = ET.Element("cpu", mode="custom", match="exact")
-        guest_cpu.extend(
-            deepcopy(child)
-            for child in host_model
-            if child.tag in {"model", "vendor", "feature"}
-        )
-        required_features = {
-            child.get("name"): child for child in cpu.findall("feature")
-        }
-        for child in guest_cpu.findall("feature"):
-            if child.get("name") in required_features:
-                guest_cpu.remove(child)
-        guest_cpu.extend(deepcopy(child) for child in required_features.values())
-        cpu = guest_cpu
-    elif mode != "custom":
-        raise MoveError(f"Unsupported guest CPU mode {mode!r}")
-    if cpu.find("model") is not None:
-        target.virsh(
-            "hypervisor-cpu-compare",
-            "/dev/stdin",
-            "--error",
-            *target_args,
-            *(("--emulator", target_emulator) if target_emulator else ()),
-            input_text=ET.tostring(cpu, encoding="unicode"),
-        )
-    elif mode == "custom" and cpu.findall("feature"):
-        raise MoveError("CPU features without an explicit CPU model cannot be compared")
+    _check_cpu(
+        source,
+        target,
+        root,
+        target_caps,
+        source_args,
+        target_args,
+        source_emulator,
+        target_emulator,
+        allow_host_passthrough=allow_host_passthrough,
+        cpu_mode=cpu_mode,
+    )
+    _check_and_update_video(target, target_caps, root, video)
 
 
 def destination_matches(root: ET.Element, expected: ET.Element) -> bool:
@@ -585,6 +705,8 @@ def build_plan(
     eject_cdrom: bool = False,
     machine_type: str | None = None,
     emulator: str | None = None,
+    cpu_mode: str | None = None,
+    video: str | None = None,
 ) -> MovePlan:
     SecurityValidator.validate_vm_name(name)
     source_id, target_id = source.identity(), target.identity()
@@ -647,6 +769,8 @@ def build_plan(
         allow_host_passthrough=allow_host_passthrough,
         machine_type=machine_type,
         emulator=emulator,
+        cpu_mode=cpu_mode,
+        video=video,
     )
     network_sources(target, root, mappings)
     files = image_files(source, target, root, final, eject_cdrom=eject_cdrom)

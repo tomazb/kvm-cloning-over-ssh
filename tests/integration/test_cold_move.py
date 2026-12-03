@@ -818,6 +818,10 @@ def test_machine_type_override_same_family_and_rejections(hosts, tmp_path):
     assert invalid.exit_code == 1
     assert "Invalid machine type" in invalid.output
 
+    unrecognized = hosts.move("--dry-run", "--machine-type", "microvm")
+    assert unrecognized.exit_code == 1
+    assert "chipset family" in unrecognized.output
+
     moved = hosts.move("--journal", str(journal), "--machine-type", "pc-q35-rhel9.6.0")
     assert moved.exit_code == 0, moved.output
     dest_os_type = ET.fromstring(hosts.target.domain).find("./os/type")
@@ -841,7 +845,7 @@ def test_machine_type_override_same_family_and_rejections(hosts, tmp_path):
         for call in hosts.target.calls
     )
 
-    # Cross-chipset switching must be rejected without modifying either host.
+    # Cross-chipset overrides must be rejected without modifying either host.
     i440fx_root = ET.fromstring(ORIGINAL_XML)
     i440fx_os = i440fx_root.find("./os/type")
     assert i440fx_os is not None
@@ -858,3 +862,172 @@ def test_machine_type_override_same_family_and_rejections(hosts, tmp_path):
     assert cross.exit_code == 1
     assert "chipset family" in cross.output
     assert not cross_journal.exists()
+
+    i440fx_journal = tmp_path / "i440fx.json"
+    i440fx_moved = hosts.move(
+        "--journal", str(i440fx_journal), "--machine-type", "pc-i440fx-rhel10.0.0"
+    )
+    assert i440fx_moved.exit_code == 0, i440fx_moved.output
+    i440fx_dest_os = ET.fromstring(hosts.target.domain).find("./os/type")
+    assert (
+        i440fx_dest_os is not None
+        and i440fx_dest_os.get("machine") == "pc-i440fx-rhel10.0.0"
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("target_mode", ["host-model", "host-passthrough"])
+def test_cpu_mode_override_strips_source_vendor_details_and_rolls_back(
+    hosts, tmp_path, target_mode
+):
+    root = ET.fromstring(ORIGINAL_XML)
+    cpu = ET.SubElement(root, "cpu", mode="custom", check="partial")
+    ET.SubElement(cpu, "model", fallback="forbid").text = "EPYC-Genoa"
+    ET.SubElement(cpu, "vendor").text = "AMD"
+    ET.SubElement(cpu, "topology", sockets="1", dies="1", cores="4", threads="1")
+    ET.SubElement(cpu, "feature", policy="require", name="svm")
+    source_xml = ET.tostring(root, encoding="unicode")
+    hosts.source.domain = source_xml
+    hosts.target.cpu_compare_error = "incompatible vendor AMD"
+    hosts.target.capabilities_xml = (
+        "<domainCapabilities><cpu>"
+        '<mode name="host-model" supported="yes"/>'
+        '<mode name="host-passthrough" supported="yes"/>'
+        "</cpu></domainCapabilities>"
+    )
+
+    dry = hosts.move("--dry-run", "--cpu-mode", target_mode)
+    assert dry.exit_code == 0, dry.output
+    assert f"CPU mode: custom (EPYC-Genoa) -> {target_mode}" in dry.output
+    assert not any(
+        call[:4] == ("virsh", "-c", "qemu:///system", "hypervisor-cpu-compare")
+        for call in hosts.target.calls
+    )
+
+    # Reject if destination reports the requested CPU mode as unsupported.
+    hosts.target.capabilities_xml = (
+        "<domainCapabilities><cpu>"
+        f'<mode name="{target_mode}" supported="no"/>'
+        "</cpu></domainCapabilities>"
+    )
+    unsupported = hosts.move("--dry-run", "--cpu-mode", target_mode)
+    assert unsupported.exit_code == 1
+    assert f"does not support {target_mode} CPU mode" in unsupported.output
+
+    # Verify rollback restores original AMD EPYC XML intact.
+    hosts.target.capabilities_xml = (
+        "<domainCapabilities><cpu>"
+        '<mode name="host-model" supported="yes"/>'
+        '<mode name="host-passthrough" supported="yes"/>'
+        "</cpu></domainCapabilities>"
+    )
+    hosts.copy_failure = SOURCE_DISKS[1]
+    rollback_journal = tmp_path / f"cpu-{target_mode}-rb.json"
+    assert (
+        hosts.move(
+            "--journal", str(rollback_journal), "--cpu-mode", target_mode
+        ).exit_code
+        == 1
+    )
+    assert hosts.recover(rollback_journal, "--rollback").exit_code == 0
+    assert hosts.source.domain == source_xml
+
+    hosts.copy_failure = None
+    hosts.target.calls.clear()
+    journal = tmp_path / f"cpu-{target_mode}.json"
+    moved = hosts.move("--journal", str(journal), "--cpu-mode", target_mode)
+    assert moved.exit_code == 0, moved.output
+    assert not any(
+        call[:4] == ("virsh", "-c", "qemu:///system", "hypervisor-cpu-compare")
+        for call in hosts.target.calls
+    )
+    dest_cpu = ET.fromstring(hosts.target.domain).find("cpu")
+    assert dest_cpu is not None
+    assert dest_cpu.attrib == {"mode": target_mode}
+    assert dest_cpu.find("model") is None
+    assert dest_cpu.find("vendor") is None
+    assert dest_cpu.find("feature") is None
+    topology = dest_cpu.find("topology")
+    assert topology is not None and topology.attrib == {
+        "sockets": "1",
+        "dies": "1",
+        "cores": "4",
+        "threads": "1",
+    }
+
+
+@pytest.mark.integration
+def test_video_override_and_unsupported_destination_video_check(hosts, tmp_path):
+    root = ET.fromstring(ORIGINAL_XML)
+    devices = root.find("devices")
+    assert devices is not None
+    cirrus_video = ET.SubElement(devices, "video")
+    cirrus_model = ET.SubElement(
+        cirrus_video,
+        "model",
+        type="cirrus",
+        ram="65536",
+        vram="16384",
+        vgamem="8192",
+        heads="1",
+        primary="yes",
+    )
+    ET.SubElement(cirrus_model, "acceleration", accel3d="no")
+    qxl_video = ET.SubElement(devices, "video")
+    ET.SubElement(qxl_video, "model", type="qxl", vram="65536", heads="2")
+    source_xml = ET.tostring(root, encoding="unicode")
+    hosts.source.domain = source_xml
+    hosts.target.capabilities_xml = (
+        "<domainCapabilities><devices>"
+        '<video supported="yes"><enum name="modelType">'
+        "<value>virtio</value><value>vga</value><value>qxl</value>"
+        "</enum></video>"
+        "</devices></domainCapabilities>"
+    )
+
+    rejected = hosts.move("--dry-run")
+    assert rejected.exit_code == 1
+    assert "does not support video model 'cirrus'" in rejected.output
+    assert "pass --video to override" in rejected.output
+
+    unsupported_override = hosts.move("--dry-run", "--video", "bochs")
+    assert unsupported_override.exit_code == 1
+    assert "does not support video model 'bochs'" in unsupported_override.output
+
+    dry_json = hosts.runner.invoke(
+        cli,
+        [
+            "--output",
+            "json",
+            "move",
+            "src",
+            "dst",
+            "guest",
+            "--map-bridge",
+            "br-source=br-target",
+            "--dry-run",
+            "--video",
+            "virtio",
+        ],
+    )
+    assert dry_json.exit_code == 0, dry_json.output
+    assert json.loads(dry_json.stdout)["video_models"] == ["virtio", "virtio"]
+
+    hosts.copy_failure = SOURCE_DISKS[1]
+    rollback_journal = tmp_path / "video-rb.json"
+    assert (
+        hosts.move("--journal", str(rollback_journal), "--video", "virtio").exit_code
+        == 1
+    )
+    assert hosts.recover(rollback_journal, "--rollback").exit_code == 0
+    assert hosts.source.domain == source_xml
+
+    hosts.copy_failure = None
+    journal = tmp_path / "video.json"
+    moved = hosts.move("--journal", str(journal), "--video", "virtio")
+    assert moved.exit_code == 0, moved.output
+    dest_models = ET.fromstring(hosts.target.domain).findall("./devices/video/model")
+    assert len(dest_models) == 2
+    assert dest_models[0].attrib == {"type": "virtio", "heads": "1", "primary": "yes"}
+    assert dest_models[0].find("acceleration") is None
+    assert dest_models[1].attrib == {"type": "virtio", "heads": "2"}
