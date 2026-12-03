@@ -53,6 +53,9 @@ class FixtureHost:
     rejected_emulators: set[str] = field(default_factory=set)
     rejected_machines: set[str] = field(default_factory=set)
     cpu_compare_error: str | None = None
+    networks: dict[str, tuple[bool, tuple[str, ...]]] = field(
+        default_factory=lambda: {"default": (True, ())}
+    )
     calls: list[tuple[str, ...]] = field(default_factory=list)
 
     def path(self, remote_path: str) -> Path:
@@ -239,6 +242,19 @@ class TwoHosts:
             if host.cpu_compare_error:
                 raise MoveError(host.cpu_compare_error)
             return "CPU matches host capabilities"
+        if action == "net-info":
+            net_name = args[args.index("--network") + 1]
+            if net_name not in host.networks:
+                raise MoveError(f"Network not found: {net_name}")
+            active, _ = host.networks[net_name]
+            return f"Name: {net_name}\nActive: {'yes' if active else 'no'}\n"
+        if action == "net-dumpxml":
+            net_name = args[args.index("--network") + 1]
+            if net_name not in host.networks:
+                raise MoveError(f"Network not found: {net_name}")
+            _, portgroups = host.networks[net_name]
+            pg_xml = "".join(f"<portgroup name='{pg}'/>" for pg in portgroups)
+            return f"<network><name>{net_name}</name>{pg_xml}</network>"
         assert host.domain is not None
         if action == "dominfo":
             name, uid = domain_identifiers(host.domain)
@@ -1031,3 +1047,147 @@ def test_video_override_and_unsupported_destination_video_check(hosts, tmp_path)
     assert dest_models[0].attrib == {"type": "virtio", "heads": "1", "primary": "yes"}
     assert dest_models[0].find("acceleration") is None
     assert dest_models[1].attrib == {"type": "virtio", "heads": "2"}
+
+
+@pytest.mark.integration
+def test_cross_type_network_mapping_and_rollback(hosts, tmp_path):
+    root = ET.fromstring(ORIGINAL_XML)
+    devices = root.find("devices")
+    assert devices is not None
+    net_nic = ET.SubElement(devices, "interface", type="network")
+    ET.SubElement(net_nic, "mac", address="52:54:00:aa:bb:cc")
+    ET.SubElement(net_nic, "source", network="pfsenselan", portgroup="vlan10")
+    source_xml = ET.tostring(root, encoding="unicode")
+    hosts.source.domain = source_xml
+    hosts.target.networks = {"default": (True, ())}
+
+    bad_prefix = hosts.runner.invoke(
+        cli,
+        [
+            "move",
+            "src",
+            "dst",
+            "guest",
+            "--dry-run",
+            "--map-bridge",
+            "br-source=vlan:foo",
+        ],
+    )
+    assert bad_prefix.exit_code == 2
+    assert "Unsupported network target prefix" in bad_prefix.output
+
+    # Verify rollback restores original bridge and network+portgroup XML.
+    hosts.copy_failure = SOURCE_DISKS[1]
+    rb_journal = tmp_path / "net-cross-rb.json"
+    failed = hosts.runner.invoke(
+        cli,
+        [
+            "move",
+            "src",
+            "dst",
+            "guest",
+            "--journal",
+            str(rb_journal),
+            "--map-bridge",
+            "br-source=network:default",
+            "--map-network",
+            "pfsenselan=bridge:br-target",
+        ],
+    )
+    assert failed.exit_code == 1
+    assert hosts.recover(rb_journal, "--rollback").exit_code == 0
+    assert hosts.source.domain == source_xml
+
+    hosts.copy_failure = None
+    journal = tmp_path / "net-cross.json"
+    moved = hosts.runner.invoke(
+        cli,
+        [
+            "move",
+            "src",
+            "dst",
+            "guest",
+            "--journal",
+            str(journal),
+            "--map-bridge",
+            "br-source=network:default",
+            "--map-network",
+            "pfsenselan=bridge:br-target",
+        ],
+    )
+    assert moved.exit_code == 0, moved.output
+    dest_nics = ET.fromstring(hosts.target.domain).findall("./devices/interface")
+    assert len(dest_nics) == 2
+    assert dest_nics[0].get("type") == "network"
+    assert dest_nics[0].find("source").attrib == {"network": "default"}
+    assert dest_nics[1].get("type") == "bridge"
+    assert dest_nics[1].find("source").attrib == {"bridge": "br-target"}
+
+
+@pytest.mark.integration
+def test_default_network_fallback_precedence_and_strict_explicit_mappings(
+    hosts, tmp_path
+):
+    root = ET.fromstring(ORIGINAL_XML)
+    devices = root.find("devices")
+    assert devices is not None
+    nic2 = ET.SubElement(devices, "interface", type="network")
+    ET.SubElement(nic2, "mac", address="52:54:00:aa:bb:01")
+    ET.SubElement(nic2, "source", network="pfsenselan")
+    nic3 = ET.SubElement(devices, "interface", type="network")
+    ET.SubElement(nic3, "mac", address="52:54:00:aa:bb:02")
+    ET.SubElement(nic3, "source", network="opnsenselan")
+    hosts.source.domain = ET.tostring(root, encoding="unicode")
+    hosts.target.networks = {"default": (True, ())}
+
+    bad_default = hosts.runner.invoke(
+        cli,
+        ["move", "src", "dst", "guest", "--dry-run", "--default-network", "vlan:foo"],
+    )
+    assert bad_default.exit_code == 2
+    assert "Unsupported network target prefix" in bad_default.output
+
+    # Unmatched explicit --map-network must still fail even when --default-network is set.
+    unmatched = hosts.runner.invoke(
+        cli,
+        [
+            "move",
+            "src",
+            "dst",
+            "guest",
+            "--dry-run",
+            "--map-network",
+            "nonexistent=default",
+            "--default-network",
+            "default",
+        ],
+    )
+    assert unmatched.exit_code == 1
+    assert "Network mappings do not match the domain XML" in unmatched.output
+
+    # Explicit --map-network takes precedence over --default-network for opnsenselan.
+    journal = tmp_path / "net-default.json"
+    moved = hosts.runner.invoke(
+        cli,
+        [
+            "move",
+            "src",
+            "dst",
+            "guest",
+            "--journal",
+            str(journal),
+            "--map-network",
+            "opnsenselan=bridge:br-target",
+            "--default-network",
+            "default",
+        ],
+    )
+    assert moved.exit_code == 0, moved.output
+    dest_nics = ET.fromstring(hosts.target.domain).findall("./devices/interface")
+    assert [
+        (nic.get("type"), nic.find("source").get(nic.get("type"))) for nic in dest_nics
+    ] == [
+        ("network", "default"),
+        ("network", "default"),
+        ("bridge", "br-target"),
+    ]

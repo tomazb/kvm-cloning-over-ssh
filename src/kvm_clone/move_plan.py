@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import PurePosixPath
@@ -15,6 +16,9 @@ from .security import SecurityValidator
 
 CPU_MODE_OVERRIDES = frozenset({"host-passthrough", "host-model"})
 VIDEO_MODELS = frozenset({"virtio", "vga", "qxl", "bochs", "none"})
+
+NetworkTarget = tuple[str, str]
+NetworkMappings = dict[tuple[str, str], NetworkTarget]
 
 
 @dataclass(frozen=True)
@@ -143,12 +147,102 @@ def check_conflicts(
             )
 
 
-def network_sources(
-    target: Host,
+def parse_network_target(value: str, default_kind: str) -> NetworkTarget:
+    """Parse a network or bridge target string into (kind, name)."""
+    if ":" in value:
+        prefix, _, name = value.partition(":")
+        if prefix not in {"network", "bridge"}:
+            raise ValueError(
+                f"Unsupported network target prefix {prefix!r}; "
+                "use NAME, 'network:NAME', or 'bridge:NAME'"
+            )
+        kind = prefix
+    else:
+        kind, name = default_kind, value
+    if (
+        not name
+        or name.startswith("-")
+        or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in name)
+    ):
+        raise ValueError(f"Invalid destination {kind} name: {name!r}")
+    if kind == "bridge" and (
+        not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", name) or ".." in name
+    ):
+        raise ValueError(f"Invalid destination bridge name: {name!r}")
+    return (kind, name)
+
+
+def parse_network_mappings(
+    networks: Iterable[str], bridges: Iterable[str]
+) -> NetworkMappings:
+    """Parse CLI --map-network and --map-bridge options."""
+    mappings: NetworkMappings = {}
+    for source_kind, values in (("network", networks), ("bridge", bridges)):
+        for value in values:
+            original, separator, replacement = value.partition("=")
+            if (
+                not separator
+                or not original
+                or not replacement
+                or (source_kind, original) in mappings
+            ):
+                raise ValueError(
+                    f"Use one SOURCE=DEST mapping per {source_kind}, got {value!r}"
+                )
+            mappings[(source_kind, original)] = parse_network_target(
+                replacement, source_kind
+            )
+    return mappings
+
+
+def normalize_network_mappings(
+    mappings: Mapping[tuple[str, str], str | NetworkTarget],
+) -> NetworkMappings:
+    """Normalize explicit network/bridge mappings into validated (kind, name) targets."""
+    normalized: NetworkMappings = {}
+    for (src_kind, src_name), dest in mappings.items():
+        if src_kind not in {"network", "bridge"} or not src_name:
+            raise ValueError(
+                f"Unsupported network mapping source: {(src_kind, src_name)!r}"
+            )
+        if isinstance(dest, tuple):
+            kind_val, name_val = dest
+            normalized[(src_kind, src_name)] = (
+                parse_network_target(f"{kind_val}:{name_val}", src_kind)
+                if kind_val
+                else parse_network_target(name_val, src_kind)
+            )
+        else:
+            normalized[(src_kind, src_name)] = parse_network_target(dest, src_kind)
+    return normalized
+
+
+def resolve_network_overrides(
+    mappings: Mapping[tuple[str, str], str | NetworkTarget],
+    default_network: str | None,
+) -> tuple[NetworkMappings, NetworkTarget | None]:
+    """Normalize explicit network mappings and optional fallback network target."""
+    normalized = normalize_network_mappings(mappings)
+    default_target = (
+        parse_network_target(default_network, "network")
+        if default_network is not None
+        else None
+    )
+    return normalized, default_target
+
+
+def rewrite_network_interfaces(
     root: ET.Element,
-    mappings: dict[tuple[str, str], str],
-) -> None:
+    mappings: Mapping[tuple[str, str], str | NetworkTarget],
+    default_target: NetworkTarget | None = None,
+    *,
+    strict: bool = True,
+) -> list[tuple[str, str, str | None, bool]]:
+    """Apply explicit and fallback network/bridge rewrites to domain XML."""
+    normalized = normalize_network_mappings(mappings)
+
     used: set[tuple[str, str]] = set()
+    resolved: list[tuple[str, str, str | None, bool]] = []
     for nic in root.findall("./devices/interface"):
         kind = nic.get("type")
         source = nic.find("source")
@@ -158,42 +252,86 @@ def network_sources(
             or nic.find("virtualport") is not None
             or nic.find("script") is not None
         ):
-            raise MoveError(
-                f"Unsupported network interface type or attachment: {kind!r}"
-            )
+            if strict:
+                raise MoveError(
+                    f"Unsupported network interface type or attachment: {kind!r}"
+                )
+            continue
         assert kind is not None
         original = source.get(kind)
         if not original:
-            raise MoveError(f"Missing network source for {kind} interface")
+            if strict:
+                raise MoveError(f"Missing network source for {kind} interface")
+            continue
         key = (kind, original)
-        mapped = mappings.get(key, original)
-        if key in mappings:
+        remapped = False
+        if key in normalized:
             used.add(key)
-            source.set(kind, mapped)
-        if kind == "bridge":
-            if not re.fullmatch(r"[a-zA-Z0-9_.-]+", mapped) or not target.test(
-                "-d", f"/sys/class/net/{mapped}/bridge"
+            target_kind, target_name = normalized[key]
+            remapped = True
+        elif default_target is not None:
+            target_kind, target_name = default_target
+            remapped = True
+        else:
+            target_kind, target_name = kind, original
+
+        if (target_kind, target_name) != (kind, original):
+            nic.set("type", target_kind)
+            if target_kind != kind:
+                source.attrib.pop(kind, None)
+                if target_kind == "bridge":
+                    source.attrib.pop("portgroup", None)
+            source.set(target_kind, target_name)
+
+        portgroup = source.get("portgroup") if target_kind == "network" else None
+        resolved.append((target_kind, target_name, portgroup, remapped))
+
+    if used != normalized.keys():
+        raise MoveError(
+            f"Network mappings do not match the domain XML: {sorted(normalized.keys() - used)}"
+        )
+    return resolved
+
+
+def network_sources(
+    target: Host,
+    root: ET.Element,
+    mappings: Mapping[tuple[str, str], str | NetworkTarget],
+    *,
+    default_target: NetworkTarget | None = None,
+) -> None:
+    resolved = rewrite_network_interfaces(root, mappings, default_target, strict=True)
+    checked: set[tuple[str, str, str | None]] = set()
+    for target_kind, target_name, portgroup, _ in resolved:
+        entry = (target_kind, target_name, portgroup)
+        if entry in checked:
+            continue
+        checked.add(entry)
+        if target_kind == "bridge":
+            if (
+                not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", target_name)
+                or ".." in target_name
+                or not target.test("-d", f"/sys/class/net/{target_name}/bridge")
             ):
                 raise MoveError(
-                    f"{target.endpoint}: Linux bridge {mapped!r} is unavailable"
+                    f"{target.endpoint}: Linux bridge {target_name!r} is unavailable"
                 )
         else:
-            info = target.virsh("net-info", "--network", mapped)
+            info = target.virsh("net-info", "--network", target_name)
             if not re.search(r"^Active:\s+yes\s*$", info, re.MULTILINE):
-                raise MoveError(f"{target.endpoint}: network {mapped!r} is inactive")
-            group = source.get("portgroup")
-            if group:
-                network_xml = read_xml(target.virsh("net-dumpxml", "--network", mapped))
+                raise MoveError(
+                    f"{target.endpoint}: network {target_name!r} is inactive"
+                )
+            if portgroup:
+                network_xml = read_xml(
+                    target.virsh("net-dumpxml", "--network", target_name)
+                )
                 if not any(
-                    x.get("name") == group for x in network_xml.findall("portgroup")
+                    x.get("name") == portgroup for x in network_xml.findall("portgroup")
                 ):
                     raise MoveError(
-                        f"{target.endpoint}: portgroup {group!r} is missing on {mapped!r}"
+                        f"{target.endpoint}: portgroup {portgroup!r} is missing on {target_name!r}"
                     )
-    if used != mappings.keys():
-        raise MoveError(
-            f"Network mappings do not match the domain XML: {sorted(mappings.keys() - used)}"
-        )
 
 
 def _machine_family(machine: str) -> str | None:
@@ -698,7 +836,7 @@ def build_plan(
     name: str,
     storage_dir: str,
     transfer_host: str,
-    mappings: dict[tuple[str, str], str],
+    mappings: Mapping[tuple[str, str], str | NetworkTarget],
     transfer_timeout: int,
     *,
     allow_host_passthrough: bool = False,
@@ -707,8 +845,15 @@ def build_plan(
     emulator: str | None = None,
     cpu_mode: str | None = None,
     video: str | None = None,
+    default_network: str | None = None,
 ) -> MovePlan:
     SecurityValidator.validate_vm_name(name)
+    default_target: NetworkTarget | None = None
+    if default_network is not None:
+        try:
+            default_target = parse_network_target(default_network, "network")
+        except ValueError as exc:
+            raise MoveError(str(exc)) from exc
     source_id, target_id = source.identity(), target.identity()
     if source_id == target_id:
         raise MoveError("Source and destination resolve to the same host")
@@ -772,7 +917,10 @@ def build_plan(
         cpu_mode=cpu_mode,
         video=video,
     )
-    network_sources(target, root, mappings)
+    try:
+        network_sources(target, root, mappings, default_target=default_target)
+    except ValueError as exc:
+        raise MoveError(str(exc)) from exc
     files = image_files(source, target, root, final, eject_cdrom=eject_cdrom)
     available = free_bytes(target, directory)
     required = sum(max(4096, item.allocated) for item in files)

@@ -45,6 +45,9 @@ class CloneFixture:
         self.attached_cdrom: str | None = None
         self.vm_name = "guest"
         self.defined_xml: str | None = None
+        self.interfaces: list[tuple[str, str, str | None]] = []
+        self.networks: dict[str, tuple[bool, tuple[str, ...]]] = {"default": (True, ())}
+        self.bridges: set[str] = set()
 
     async def execute(self, command: str) -> tuple[str, str, int]:
         return await asyncio.to_thread(self._execute, command)
@@ -60,6 +63,30 @@ class CloneFixture:
             return "", "", 0
         if argv[0] == "test" and "/sys/fs/selinux/enforce" in argv:
             return "", "", 1
+        if (
+            argv[0] == "test"
+            and len(argv) >= 3
+            and argv[1] == "-d"
+            and argv[2].startswith("/sys/class/net/")
+            and argv[2].endswith("/bridge")
+        ):
+            bridge = argv[2].removeprefix("/sys/class/net/").removesuffix("/bridge")
+            return "", "", 0 if bridge in self.bridges else 1
+        if argv[0] == "virsh":
+            action = argv[3]
+            if action == "net-info":
+                net_name = argv[argv.index("--network") + 1]
+                if net_name not in self.networks:
+                    return "", f"error: Network not found: {net_name}", 1
+                active, _ = self.networks[net_name]
+                return f"Name: {net_name}\nActive: {'yes' if active else 'no'}\n", "", 0
+            if action == "net-dumpxml":
+                net_name = argv[argv.index("--network") + 1]
+                if net_name not in self.networks:
+                    return "", f"error: Network not found: {net_name}", 1
+                _, portgroups = self.networks[net_name]
+                pg_xml = "".join(f"<portgroup name='{pg}'/>" for pg in portgroups)
+                return f"<network><name>{net_name}</name>{pg_xml}</network>", "", 0
         if argv[0] == "rsync":
             disk = Path(argv[-2])
             destination = Path(argv[-1].removeprefix("target:"))
@@ -105,6 +132,13 @@ class CloneFixture:
             ET.SubElement(cdrom, "source", file=self.attached_cdrom)
             ET.SubElement(cdrom, "target", dev="sda", bus="sata")
             ET.SubElement(cdrom, "readonly")
+        for idx, (kind, src_name, portgroup) in enumerate(self.interfaces):
+            iface = ET.SubElement(devices, "interface", type=kind)
+            ET.SubElement(iface, "mac", address=f"52:54:00:11:22:{idx + 10:02x}")
+            src_attrib = {kind: src_name}
+            if portgroup and kind == "network":
+                src_attrib["portgroup"] = portgroup
+            ET.SubElement(iface, "source", **src_attrib)
         return ET.tostring(xml, encoding="unicode")
 
     async def define(self, _conn: SimpleNamespace, definition: str) -> None:
@@ -582,3 +616,204 @@ async def test_non_staged_clone_eject_cdrom_skips_iso_transfer(
     )
     assert disks[1].get("device") == "cdrom"
     assert disks[1].find("source") is None
+
+
+def test_staged_network_mappings_default_and_resume_validation(
+    clone_fixture: CloneFixture,
+) -> None:
+    clone_fixture.interfaces = [
+        ("bridge", "infrabr0", None),
+        ("network", "pfsenselan", "vlan10"),
+        ("bridge", "serversbr0", None),
+    ]
+    clone_fixture.networks = {"default": (True, ())}
+    clone_fixture.bridges = {"br0"}
+
+    # Missing target bridge fails preflight before copying disks.
+    missing_bridge = clone_fixture.invoke(
+        "--staged",
+        "--dry-run",
+        "--map-network",
+        "pfsenselan=bridge:missingbr",
+    )
+    assert missing_bridge.exit_code == 1
+    assert "Linux bridge 'missingbr' is unavailable" in missing_bridge.output
+    assert not clone_fixture.copies
+
+    # Inactive target network fails preflight before copying disks.
+    clone_fixture.networks = {"default": (False, ())}
+    inactive_net = clone_fixture.invoke(
+        "--staged",
+        "--dry-run",
+        "--map-bridge",
+        "infrabr0=network:default",
+    )
+    assert inactive_net.exit_code == 1
+    assert "network 'default' is inactive" in inactive_net.output
+    assert not clone_fixture.copies
+
+    # Valid cross-type explicit mappings + fallback --default-network + --resume check.
+    clone_fixture.networks = {"default": (True, ())}
+    clone_fixture.fail_once = clone_fixture.disks[1].name
+    first = clone_fixture.invoke(
+        "--staged",
+        "--map-bridge",
+        "infrabr0=network:default",
+        "--map-network",
+        "pfsenselan=bridge:br0",
+        "--default-network",
+        "default",
+    )
+    assert first.exit_code == 1
+    operation = clone_fixture.operation(first)
+
+    mismatch = clone_fixture.invoke(
+        "--resume",
+        operation,
+        "--map-bridge",
+        "infrabr0=network:default",
+        "--map-network",
+        "pfsenselan=bridge:br0",
+    )
+    assert mismatch.exit_code == 1
+    assert "does not match the saved plan" in mismatch.output
+
+    resumed = clone_fixture.invoke(
+        "--resume",
+        operation,
+        "--map-bridge",
+        "infrabr0=network:default",
+        "--map-network",
+        "pfsenselan=bridge:br0",
+        "--default-network",
+        "default",
+    )
+    assert resumed.exit_code == 0, (resumed.output, resumed.exception)
+    assert clone_fixture.defined_xml is not None
+    dest_nics = ET.fromstring(clone_fixture.defined_xml).findall("./devices/interface")
+    assert [(nic.get("type"), nic.find("source").attrib) for nic in dest_nics] == [
+        ("network", {"network": "default"}),
+        ("bridge", {"bridge": "br0"}),
+        ("network", {"network": "default"}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_non_staged_clone_rewrites_network_mappings_and_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime
+
+    from kvm_clone.client import KVMCloneClient
+    from kvm_clone.models import DiskInfo, NetworkInfo, ResourceInfo, VMInfo
+
+    source_xml = """<domain type="kvm">
+      <name>guest_clone</name>
+      <devices>
+        <disk type="file" device="disk">
+          <driver name="qemu" type="qcow2"/>
+          <source file="/var/lib/libvirt/images/guest.qcow2"/>
+          <target dev="vda" bus="virtio"/>
+        </disk>
+        <interface type="bridge">
+          <mac address="52:54:00:11:22:33"/>
+          <source bridge="infrabr0"/>
+          <model type="virtio"/>
+        </interface>
+        <interface type="network">
+          <mac address="52:54:00:11:22:44"/>
+          <source network="pfsenselan" portgroup="vlan10"/>
+          <model type="virtio"/>
+        </interface>
+      </devices>
+    </domain>"""
+
+    vm_info = VMInfo(
+        name="guest",
+        uuid="source-uuid",
+        state=VMState.STOPPED,
+        memory=2048,
+        vcpus=2,
+        disks=[
+            DiskInfo(
+                path="/var/lib/libvirt/images/guest.qcow2",
+                size=10 * 1024**3,
+                format="qcow2",
+                target="vda",
+                device="disk",
+            ),
+        ],
+        networks=[
+            NetworkInfo(
+                interface="eth0", mac_address="52:54:00:11:22:33", network="infrabr0"
+            )
+        ],
+        host="source",
+        created=datetime.now(),
+        last_modified=datetime.now(),
+    )
+
+    @asynccontextmanager
+    async def fake_connect(
+        _self: SSHTransport, host: str
+    ) -> AsyncIterator[SimpleNamespace]:
+        yield SimpleNamespace(host=host, port=22, username=None)
+
+    defined_xmls: list[str] = []
+
+    async def fake_transfer(
+        _self: object,
+        _source_host: str,
+        _dest_host: str,
+        _source_path: str,
+        new_vm_name: str,
+        *_args: object,
+        **_kwargs: object,
+    ) -> str:
+        return f"/var/lib/libvirt/images/{new_vm_name}.qcow2"
+
+    async def fake_define(
+        _self: LibvirtWrapper, _conn: SimpleNamespace, xml: str
+    ) -> None:
+        defined_xmls.append(xml)
+
+    async def fake_vm_exists(
+        _self: LibvirtWrapper, conn: SimpleNamespace, _name: str
+    ) -> bool:
+        return conn.host == "source"
+
+    monkeypatch.setattr(SSHTransport, "connect", fake_connect)
+    monkeypatch.setattr(LibvirtWrapper, "vm_exists", fake_vm_exists)
+    monkeypatch.setattr(LibvirtWrapper, "get_vm_info", AsyncMock(return_value=vm_info))
+    monkeypatch.setattr(
+        LibvirtWrapper,
+        "get_host_resources",
+        AsyncMock(
+            return_value=ResourceInfo(8192, 4096, 12 * 1024**3, 12 * 1024**3, 8, 10.0)
+        ),
+    )
+    monkeypatch.setattr(
+        LibvirtWrapper, "clone_vm_definition", AsyncMock(return_value=source_xml)
+    )
+    monkeypatch.setattr(LibvirtWrapper, "create_vm_from_xml", fake_define)
+
+    from kvm_clone.cloner import VMCloner
+
+    monkeypatch.setattr(VMCloner, "_transfer_disk_image", fake_transfer)
+
+    async with KVMCloneClient() as client:
+        result = await client.clone_vm(
+            "source",
+            "target",
+            "guest",
+            network_mappings={("bridge", "infrabr0"): ("network", "default")},
+            default_network="bridge:br0",
+        )
+
+    assert result.success, result.error
+    assert len(defined_xmls) == 1
+    dest_nics = ET.fromstring(defined_xmls[0]).findall("./devices/interface")
+    assert [(nic.get("type"), nic.find("source").attrib) for nic in dest_nics] == [
+        ("network", {"network": "default"}),
+        ("bridge", {"bridge": "br0"}),
+    ]

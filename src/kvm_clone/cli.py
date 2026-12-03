@@ -20,7 +20,12 @@ from kvm_clone import KVMCloneClient
 from kvm_clone.config import config_loader
 from kvm_clone.constants import DEFAULT_OPERATION_TIMEOUT
 from kvm_clone.exceptions import ConfigurationError, KVMCloneError
-from kvm_clone.move_cli import move, move_recover
+from kvm_clone.move_cli import (
+    move,
+    move_recover,
+    read_mappings,
+    validate_default_network_option,
+)
 from kvm_clone.security import SSHSecurity
 
 # ASCII markers for terminal compatibility
@@ -154,6 +159,23 @@ def cli(
     help="Detach CD-ROM media in the cloned VM definition",
 )
 @click.option(
+    "--map-network",
+    multiple=True,
+    metavar="SOURCE=DEST",
+    help="Map a libvirt network (DEST, 'network:DEST', or 'bridge:DEST')",
+)
+@click.option(
+    "--map-bridge",
+    multiple=True,
+    metavar="SOURCE=DEST",
+    help="Map a Linux bridge (DEST, 'bridge:DEST', or 'network:DEST')",
+)
+@click.option(
+    "--default-network",
+    metavar="DEST",
+    help="Fallback destination network for unmapped NICs (NAME, 'network:NAME', or 'bridge:NAME')",
+)
+@click.option(
     "--bandwidth-limit", "-b", help='Rate limit per remote disk transfer (e.g., "100M")'
 )
 @click.option(
@@ -181,8 +203,13 @@ def clone(
     staged: bool,
     resume: str | None,
     eject_cdrom: bool,
+    map_network: tuple[str, ...],
+    map_bridge: tuple[str, ...],
+    default_network: str | None,
 ) -> None:
     """Clone a virtual machine from source to destination host."""
+    validate_default_network_option(default_network)
+    mappings = read_mappings(map_network, map_bridge)
 
     def _load_network_config(path: str) -> Any:
         with open(path, "r") as handle:
@@ -220,6 +247,8 @@ def clone(
                     verify=verify,
                     preserve_mac=preserve_mac,
                     network_config=network_cfg,
+                    network_mappings=mappings,
+                    default_network=default_network,
                     bandwidth_limit=bandwidth_limit,
                     staged=staged,
                     resume=resume,

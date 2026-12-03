@@ -59,8 +59,13 @@ unchanged.
       --map-bridge br-prod=br-apps \
       --transfer-host target-from-source
 
-Use `--map-network SOURCE=DEST` for libvirt networks. The dry run checks that a
-mapped network is active and that any referenced portgroup exists. Pass
+Use `--map-network SOURCE=DEST` for libvirt networks (or `network:DEST` /
+`bridge:DEST` to change attachment type), `--map-bridge SOURCE=DEST` for Linux
+bridges (including `bridge=network:DEST`, which strips any `portgroup`), and
+`--default-network DEST` (`NAME`, `network:NAME`, or `bridge:NAME`) as a
+fallback for any unmapped NICs. Explicit `--map-network` / `--map-bridge`
+mappings still require matching source interfaces, and all destination networks,
+portgroups, and bridges are verified active before the move. Pass
 `--allow-host-passthrough` to move `host-passthrough` guests between compatible
 hosts, `--cpu-mode` (`host-passthrough` or `host-model`) to reset the CPU
 definition on cold moves across CPU vendors (such as AMD to Intel),

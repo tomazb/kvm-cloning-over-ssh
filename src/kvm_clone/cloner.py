@@ -32,6 +32,8 @@ from .models import (
     ProgressInfo,
     ValidationResult,
 )
+from .move_host import MoveError
+from .move_plan import resolve_network_overrides, rewrite_network_interfaces
 from .progress import create_disk_progress_info
 from .security import CommandBuilder, SecurityValidator
 from .transport import SSHTransport
@@ -163,6 +165,20 @@ class VMCloner:
                     source_conn, vm_name, new_vm_name, clone_options.preserve_mac
                 )
                 root = ET.fromstring(new_xml)
+                if (
+                    clone_options.network_mappings
+                    or clone_options.default_network is not None
+                ):
+                    try:
+                        normalized, default_target = resolve_network_overrides(
+                            clone_options.network_mappings,
+                            clone_options.default_network,
+                        )
+                        rewrite_network_interfaces(
+                            root, normalized, default_target, strict=False
+                        )
+                    except (MoveError, ValueError) as exc:
+                        raise ValidationError(str(exc)) from exc
                 ejected_cdrom_targets: set[str] = set()
                 if clone_options.eject_cdrom:
                     for disk_elem in root.findall("./devices/disk"):
@@ -306,11 +322,19 @@ class VMCloner:
         Returns:
             ValidationResult: Validation results
         """
-        errors = []
-        warnings = []
+        errors: list[str] = []
+        warnings: list[str] = []
         vm_info = None
 
         try:
+            try:
+                resolve_network_overrides(
+                    clone_options.network_mappings, clone_options.default_network
+                )
+            except ValueError as e:
+                errors.append(str(e))
+                return ValidationResult(valid=False, errors=errors, warnings=warnings)
+
             # Verify source VM exists
             async with self.transport.connect(source_host) as source_conn:
                 if not await self.libvirt.vm_exists(source_conn, vm_name):
