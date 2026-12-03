@@ -100,6 +100,7 @@ class KVMCloneClient:
         verify: bool = True,
         preserve_mac: bool = False,
         network_config: dict[str, Any] | None = None,
+        bandwidth_limit: str | None = None,
         progress_callback: Callable[[ProgressInfo], None] | None = None,
     ) -> CloneResult:
         """
@@ -117,6 +118,7 @@ class KVMCloneClient:
             verify: Verify integrity after transfer
             preserve_mac: Preserve MAC addresses
             network_config: Custom network configuration
+            bandwidth_limit: Rate limit per remote rsync transfer
             progress_callback: Callback for progress updates
 
         Returns:
@@ -131,6 +133,11 @@ class KVMCloneClient:
             verify=verify,
             preserve_mac=preserve_mac,
             network_config=network_config,
+            bandwidth_limit=(
+                bandwidth_limit
+                if bandwidth_limit is not None
+                else self.config.get("bandwidth_limit")
+            ),
         )
 
         result = await self.cloner.clone(

@@ -181,6 +181,13 @@ class CommandBuilder:
         return template.format(**quoted_kwargs)
 
     @staticmethod
+    def validate_bandwidth_limit(bandwidth_limit: str | None) -> None:
+        if bandwidth_limit is not None and not re.fullmatch(
+            r"[0-9]+[KMG]?", bandwidth_limit
+        ):
+            raise ValidationError(f"Invalid bandwidth limit format: {bandwidth_limit}")
+
+    @staticmethod
     def build_rsync_command(
         source_path: str,
         dest_path: str,
@@ -204,12 +211,8 @@ class CommandBuilder:
         cmd_parts = ["rsync", "-avz", "--progress"]
 
         # Add bandwidth limit if specified
-        if bandwidth_limit:
-            # Validate bandwidth limit format
-            if not re.match(r"^\d+[KMG]?$", bandwidth_limit):
-                raise ValidationError(
-                    f"Invalid bandwidth limit format: {bandwidth_limit}"
-                )
+        CommandBuilder.validate_bandwidth_limit(bandwidth_limit)
+        if bandwidth_limit is not None:
             cmd_parts.extend(["--bwlimit", bandwidth_limit])
 
         # Add additional options if provided

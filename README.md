@@ -150,11 +150,18 @@ kvm-clone clone source.example.com dest.example.com my-vm \
   --compress \
   --verify
 
+# Cap a single remote disk transfer at a time
+kvm-clone clone source.example.com dest.example.com my-vm \
+  --bandwidth-limit 100M --parallel 1
+
 # Force overwrite existing VM
 kvm-clone clone source.example.com dest.example.com my-vm \
   --force \
   --new-name existing-vm
 ```
+
+The rate applies per remote disk transfer. Set `default_bandwidth_limit` in the
+configuration to supply a default for `clone`. Only network copies use the cap.
 
 ### Synchronize VMs
 
