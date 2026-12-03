@@ -131,8 +131,9 @@ async def test_session_trust_is_scoped_to_the_requested_alias(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("host", ["storage_target", "2001:db8::8"])
+@pytest.mark.parametrize("vm_name", ["guest", "rhel9.6-template"])
 async def test_checkpoint_accepts_the_sync_endpoint(
-    host: str, monkeypatch: pytest.MonkeyPatch
+    host: str, vm_name: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     transport = SSHTransport()
     execute = AsyncMock(return_value=("", "", 0))
@@ -145,12 +146,10 @@ async def test_checkpoint_accepts_the_sync_endpoint(
     monkeypatch.setattr(transport, "connect", connect)
     try:
         await VMSynchronizer(transport, LibvirtWrapper())._create_checkpoint(
-            host, "guest"
+            host, vm_name
         )
-        assert shlex.split(execute.await_args.args[0])[:3] == [
-            "virsh",
-            "snapshot-create-as",
-            "guest",
-        ]
+        cmd = shlex.split(execute.await_args.args[0])
+        assert cmd[:3] == ["virsh", "snapshot-create-as", vm_name]
+        assert cmd[3].startswith(f"{vm_name}_sync_checkpoint_")
     finally:
         await transport.close_all()

@@ -28,6 +28,10 @@ class TestSecurityValidatorVMName:
             "vm_with_underscores",
             "vm-with-hyphens",
             "MixedCase123",
+            "vm.name",
+            "rhel9.6-template",
+            "rhel10.0-GA",
+            "win10-AD-int.all-it",
         ]
         for name in valid_names:
             result = SecurityValidator.validate_vm_name(name)
@@ -90,10 +94,16 @@ class TestSecurityValidatorVMName:
         with pytest.raises(ValidationError):
             SecurityValidator.validate_vm_name("vm/path")
 
-    def test_vm_name_with_dots_rejected(self):
-        """Test VM name with dots is rejected."""
+    @pytest.mark.parametrize(
+        "invalid_name",
+        [".", "..", ".hidden", "vm.", "vm..name", "-leading", "vm.name\n", "test-vm\n"],
+    )
+    def test_vm_name_with_unsafe_dots_or_leading_hyphen_rejected(
+        self, invalid_name: str
+    ):
+        """Test VM names with unsafe dots, leading hyphens, or trailing newlines are rejected."""
         with pytest.raises(ValidationError):
-            SecurityValidator.validate_vm_name("vm.name")
+            SecurityValidator.validate_vm_name(invalid_name)
 
 
 class TestSecurityValidatorHostname:
@@ -177,10 +187,22 @@ class TestSecurityValidatorSnapshotName:
             "SNAPSHOT",
             "snap-with-hyphens",
             "snap_with_underscores",
+            "rhel9.6-template_sync_checkpoint_1700000000",
         ]
         for name in valid_names:
             result = SecurityValidator.validate_snapshot_name(name)
             assert result == name
+
+    @pytest.mark.parametrize(
+        "invalid_name",
+        [".", "..", ".hidden", "snap.", "snap..1", "-snap", "snap.1\n"],
+    )
+    def test_snapshot_name_with_unsafe_dots_hyphens_or_newline_rejected(
+        self, invalid_name: str
+    ):
+        """Test snapshot names with unsafe dots, leading hyphens, or newlines are rejected."""
+        with pytest.raises(ValidationError):
+            SecurityValidator.validate_snapshot_name(invalid_name)
 
     def test_empty_snapshot_name_rejected(self):
         """Test empty snapshot name is rejected."""

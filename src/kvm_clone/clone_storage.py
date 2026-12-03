@@ -15,6 +15,12 @@ from .constants import DEFAULT_DISK_POOL_PATH
 from .exceptions import TransferError, ValidationError
 from .libvirt_wrapper import LibvirtWrapper
 from .models import CloneOptions, VMState
+from .move_host import MoveError
+from .move_plan import (
+    eject_cdrom_media,
+    resolve_network_overrides,
+    rewrite_network_interfaces,
+)
 from .security import CommandBuilder, SecurityValidator
 from .transport import SSHConnection, SSHTransport
 
@@ -98,7 +104,11 @@ async def verify_source(source: SSHConnection, disk: CloneDisk) -> None:
 
 
 async def plan_disks(
-    source: SSHConnection, xml: ET.Element, final: str
+    source: SSHConnection,
+    xml: ET.Element,
+    final: str,
+    *,
+    eject_cdrom: bool = False,
 ) -> list[CloneDisk]:
     if (
         xml.find("./os/nvram") is not None
@@ -110,6 +120,9 @@ async def plan_disks(
 
     disks: list[CloneDisk] = []
     for element in xml.findall("./devices/disk"):
+        if eject_cdrom and element.get("device") == "cdrom":
+            eject_cdrom_media(element)
+            continue
         src = element.find("source")
         if src is None and element.get("device") in {"cdrom", "floppy"}:
             continue
@@ -212,6 +225,65 @@ async def preflight_space(
         )
 
 
+async def validate_target_networks(
+    target: SSHConnection,
+    targets: list[tuple[str, str, str | None, bool]],
+) -> None:
+    """Verify remapped target bridges and active libvirt networks exist."""
+    checked: set[tuple[str, str, str | None]] = set()
+    for target_kind, target_name, portgroup, remapped in targets:
+        if not remapped:
+            continue
+        entry = (target_kind, target_name, portgroup)
+        if entry in checked:
+            continue
+        checked.add(entry)
+        if target_kind == "bridge":
+            _, _, status = await target.execute_command(
+                shlex.join(("test", "-d", f"/sys/class/net/{target_name}/bridge"))
+            )
+            if status != 0:
+                raise ValidationError(
+                    f"{target.host}: Linux bridge {target_name!r} is unavailable"
+                )
+        else:
+            info = await run(
+                target,
+                "virsh",
+                "-c",
+                "qemu:///system",
+                "net-info",
+                "--network",
+                target_name,
+            )
+            if not re.search(r"^Active:\s+yes\s*$", info, re.MULTILINE):
+                raise ValidationError(
+                    f"{target.host}: network {target_name!r} is inactive"
+                )
+            if portgroup:
+                network_xml = await run(
+                    target,
+                    "virsh",
+                    "-c",
+                    "qemu:///system",
+                    "net-dumpxml",
+                    "--network",
+                    target_name,
+                )
+                try:
+                    parsed = ET.fromstring(network_xml)
+                except ET.ParseError as exc:
+                    raise ValidationError(
+                        f"{target.host}: invalid XML for network {target_name!r}: {exc}"
+                    ) from exc
+                if not any(
+                    x.get("name") == portgroup for x in parsed.findall("portgroup")
+                ):
+                    raise ValidationError(
+                        f"{target.host}: portgroup {portgroup!r} is missing on {target_name!r}"
+                    )
+
+
 async def stage_disk(
     transport: SSHTransport,
     source: SSHConnection,
@@ -311,7 +383,21 @@ async def clone_staged(
         if uuid is None:
             uuid = ET.SubElement(xml, "uuid")
         uuid.text = operation
-        disks = await plan_disks(source, xml, final)
+        try:
+            normalized_mappings, default_target = resolve_network_overrides(
+                options.network_mappings, options.default_network
+            )
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
+        if normalized_mappings or default_target is not None:
+            try:
+                resolved_networks = rewrite_network_interfaces(
+                    xml, normalized_mappings, default_target, strict=False
+                )
+            except (MoveError, ValueError) as exc:
+                raise ValidationError(str(exc)) from exc
+            await validate_target_networks(target, resolved_networks)
+        disks = await plan_disks(source, xml, final, eject_cdrom=options.eject_cdrom)
         definition = ET.tostring(xml, encoding="unicode")
         plan: dict[str, object] = {
             "version": 1,
@@ -321,6 +407,17 @@ async def clone_staged(
             "preserve_mac": options.preserve_mac,
             "disks": [asdict(disk) for disk in disks],
         }
+        if options.eject_cdrom:
+            plan["eject_cdrom"] = True
+        if normalized_mappings:
+            plan["network_mappings"] = [
+                [src_kind, src_name, dst_kind, dst_name]
+                for (src_kind, src_name), (dst_kind, dst_name) in sorted(
+                    normalized_mappings.items()
+                )
+            ]
+        if default_target is not None:
+            plan["default_network"] = list(default_target)
 
         lock_path = f"{pool}/.kvm-clone-{new_name}.lock"
         receiver_lock = f"{pool}/.kvm-clone-{operation}.data.lock"

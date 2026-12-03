@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
-from .clone_storage import clone_staged
+from .clone_storage import clone_staged, eject_cdrom_media
 from .exceptions import (
     KVMCloneError,
     LibvirtError,
@@ -31,6 +32,8 @@ from .models import (
     ProgressInfo,
     ValidationResult,
 )
+from .move_host import MoveError
+from .move_plan import resolve_network_overrides, rewrite_network_interfaces
 from .progress import create_disk_progress_info
 from .security import CommandBuilder, SecurityValidator
 from .transport import SSHTransport
@@ -161,6 +164,41 @@ class VMCloner:
                 new_xml = await self.libvirt.clone_vm_definition(
                     source_conn, vm_name, new_vm_name, clone_options.preserve_mac
                 )
+                root = ET.fromstring(new_xml)
+                if (
+                    clone_options.network_mappings
+                    or clone_options.default_network is not None
+                ):
+                    try:
+                        normalized, default_target = resolve_network_overrides(
+                            clone_options.network_mappings,
+                            clone_options.default_network,
+                        )
+                        rewrite_network_interfaces(
+                            root, normalized, default_target, strict=False
+                        )
+                    except (MoveError, ValueError) as exc:
+                        raise ValidationError(str(exc)) from exc
+                ejected_cdrom_targets: set[str] = set()
+                if clone_options.eject_cdrom:
+                    for disk_elem in root.findall("./devices/disk"):
+                        if disk_elem.get("device") == "cdrom":
+                            target_elem = disk_elem.find("target")
+                            if target_elem is not None and target_elem.get("dev"):
+                                ejected_cdrom_targets.add(target_elem.get("dev", ""))
+                            eject_cdrom_media(disk_elem)
+
+                disks_to_transfer = [
+                    disk
+                    for disk in vm_info.disks
+                    if not (
+                        clone_options.eject_cdrom
+                        and (
+                            disk.device == "cdrom"
+                            or disk.target in ejected_cdrom_targets
+                        )
+                    )
+                ]
 
                 # Transfer disk images and collect path mappings
                 disk_path_mappings = {}  # old_path -> new_path mapping
@@ -179,7 +217,7 @@ class VMCloner:
                                     operation_id=operation_id,
                                     operation_type=OperationType.CLONE,
                                     disk_index=index,
-                                    total_disks=len(vm_info.disks),
+                                    total_disks=len(disks_to_transfer),
                                     bytes_transferred=0,  # Individual disk progress
                                     total_bytes=disk.size,
                                     disk_path=disk.path,
@@ -200,7 +238,7 @@ class VMCloner:
                 # Transfer all disks in parallel with concurrency limit
                 tasks = [
                     transfer_disk_with_limit(i, disk)
-                    for i, disk in enumerate(vm_info.disks)
+                    for i, disk in enumerate(disks_to_transfer)
                 ]
                 results = await asyncio.gather(*tasks)
 
@@ -211,9 +249,6 @@ class VMCloner:
                     transferred_bytes += size
 
                 # Update XML with new disk paths using ElementTree
-                import xml.etree.ElementTree as ET
-
-                root = ET.fromstring(new_xml)
                 for disk_elem in root.findall(".//disk[@type='file']"):
                     source_elem = disk_elem.find("source")
                     if source_elem is not None:
@@ -287,11 +322,19 @@ class VMCloner:
         Returns:
             ValidationResult: Validation results
         """
-        errors = []
-        warnings = []
+        errors: list[str] = []
+        warnings: list[str] = []
         vm_info = None
 
         try:
+            try:
+                resolve_network_overrides(
+                    clone_options.network_mappings, clone_options.default_network
+                )
+            except ValueError as e:
+                errors.append(str(e))
+                return ValidationResult(valid=False, errors=errors, warnings=warnings)
+
             # Verify source VM exists
             async with self.transport.connect(source_host) as source_conn:
                 if not await self.libvirt.vm_exists(source_conn, vm_name):
@@ -335,7 +378,13 @@ class VMCloner:
                             )
 
                         # Validate disk space: disk sizes (bytes) vs available disk (bytes)
-                        total_disk_required = sum(disk.size for disk in vm_info.disks)
+                        total_disk_required = sum(
+                            disk.size
+                            for disk in vm_info.disks
+                            if not (
+                                clone_options.eject_cdrom and disk.device == "cdrom"
+                            )
+                        )
                         if resources.available_disk < total_disk_required:
                             available_gb = resources.available_disk / (1024**3)
                             required_gb = total_disk_required / (1024**3)

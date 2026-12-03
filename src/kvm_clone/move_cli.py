@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+from xml.etree import ElementTree as ET
 
 import click
 import yaml
@@ -21,27 +22,33 @@ from .move import (
     write_journal,
 )
 from .move_host import Host, ssh_endpoint
-from .move_plan import MovePlan, build_plan, read_xml
+from .move_plan import (
+    MovePlan,
+    NetworkMappings,
+    build_plan,
+    parse_network_mappings,
+    parse_network_target,
+    read_xml,
+)
 
 
 def read_mappings(
     networks: tuple[str, ...], bridges: tuple[str, ...]
-) -> dict[tuple[str, str], str]:
-    mappings = {}
-    for kind, values in (("network", networks), ("bridge", bridges)):
-        for value in values:
-            original, separator, replacement = value.partition("=")
-            if (
-                not separator
-                or not original
-                or not replacement
-                or (kind, original) in mappings
-            ):
-                raise click.BadParameter(
-                    f"Use one SOURCE=DEST mapping per {kind}, got {value!r}"
-                )
-            mappings[kind, original] = replacement
-    return mappings
+) -> NetworkMappings:
+    try:
+        return parse_network_mappings(networks, bridges)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc)) from exc
+
+
+def validate_default_network_option(default_network: str | None) -> None:
+    if default_network is not None:
+        try:
+            parse_network_target(default_network, "network")
+        except ValueError as exc:
+            raise click.BadParameter(
+                str(exc), param_hint="'--default-network'"
+            ) from exc
 
 
 def emit(ctx: click.Context, data: dict[str, Any], message: str) -> None:
@@ -52,6 +59,36 @@ def emit(ctx: click.Context, data: dict[str, Any], message: str) -> None:
         click.echo(yaml.safe_dump(data, sort_keys=False).rstrip())
     elif not ctx.obj["quiet"]:
         click.echo(message)
+
+
+def _attached_cdroms(root: ET.Element) -> list[str]:
+    targets = []
+    for disk in root.findall("./devices/disk"):
+        if disk.get("device") != "cdrom":
+            continue
+        source = disk.find("source")
+        if source is not None and (len(source) or source.attrib):
+            target = disk.find("target")
+            targets.append(
+                target.get("dev") or "cdrom" if target is not None else "cdrom"
+            )
+    return targets
+
+
+def _video_models(root: ET.Element) -> list[str]:
+    return [
+        model_type
+        for model in root.findall("./devices/video/model")
+        if (model_type := (model.get("type") or "").strip())
+    ]
+
+
+def _describe_cpu(cpu: ET.Element | None) -> str:
+    if cpu is None:
+        return "<default>"
+    mode = cpu.get("mode", "custom")
+    model_text = (cpu.findtext("model") or "").strip()
+    return f"{mode} ({model_text})" if model_text else mode
 
 
 def show_plan(ctx: click.Context, plan: MovePlan) -> None:
@@ -66,8 +103,10 @@ def show_plan(ctx: click.Context, plan: MovePlan) -> None:
         }
         for item in plan.files
     ]
+    source_root = read_xml(plan.source_xml)
+    target_root = read_xml(plan.target_xml)
     nics = []
-    for interface in read_xml(plan.target_xml).findall("./devices/interface"):
+    for interface in target_root.findall("./devices/interface"):
         source = interface.find("source")
         mac = interface.find("mac")
         kind = interface.get("type", "")
@@ -79,10 +118,64 @@ def show_plan(ctx: click.Context, plan: MovePlan) -> None:
                     "mac": mac.get("address") if mac is not None else None,
                 }
             )
+    source_os = source_root.find("./os/type")
+    target_os = target_root.find("./os/type")
+    source_machine = source_os.get("machine") if source_os is not None else None
+    target_machine = target_os.get("machine") if target_os is not None else None
+    source_emulator = (source_root.findtext("./devices/emulator") or "").strip() or None
+    target_emulator = (target_root.findtext("./devices/emulator") or "").strip() or None
+    source_cpu = source_root.find("cpu")
+    target_cpu = target_root.find("cpu")
+    cpu_mode = target_cpu.get("mode", "custom") if target_cpu is not None else None
+    source_cpu_mode = (
+        source_cpu.get("mode", "custom") if source_cpu is not None else None
+    )
+    cpu_changed = (
+        ET.tostring(source_cpu, encoding="unicode") if source_cpu is not None else None
+    ) != (
+        ET.tostring(target_cpu, encoding="unicode") if target_cpu is not None else None
+    )
+    source_video_models = _video_models(source_root)
+    target_video_models = _video_models(target_root)
+    remaining_cdroms = set(_attached_cdroms(target_root))
+    ejected_cdroms = [
+        dev for dev in _attached_cdroms(source_root) if dev not in remaining_cdroms
+    ]
     estimated = sum(max(4096, item.allocated) for item in plan.files)
+
+    cpu_line: str | None = None
+    if cpu_changed and cpu_mode is not None:
+        source_desc = _describe_cpu(source_cpu)
+        if source_cpu_mode == cpu_mode:
+            cpu_line = f"CPU mode: {source_desc} -> {cpu_mode} (reset for destination)"
+        elif cpu_mode == "host-passthrough":
+            cpu_line = f"CPU mode: {source_desc} -> host-passthrough (compatibility check skipped)"
+        else:
+            cpu_line = f"CPU mode: {source_desc} -> {cpu_mode}"
+    elif cpu_mode == "host-passthrough":
+        cpu_line = "CPU mode: host-passthrough (compatibility check skipped)"
+
+    video_line: str | None = None
+    if target_video_models and target_video_models != source_video_models:
+        before = ", ".join(source_video_models) if source_video_models else "<default>"
+        video_line = f"Video models: {before} -> {', '.join(target_video_models)}"
+
     lines = [
         f"Plan for {plan.name} ({plan.uuid}) from {plan.source} to {plan.destination}",
         f"Estimated allocated bytes {estimated} of {plan.available} available",
+        *(
+            [f"Machine type: {source_machine} -> {target_machine}"]
+            if target_machine and source_machine and target_machine != source_machine
+            else []
+        ),
+        *(
+            [f"Emulator: {source_emulator or '<default>'} -> {target_emulator}"]
+            if target_emulator and target_emulator != source_emulator
+            else []
+        ),
+        *([cpu_line] if cpu_line is not None else []),
+        *([video_line] if video_line is not None else []),
+        *([f"Ejected CD-ROMs: {', '.join(ejected_cdroms)}"] if ejected_cdroms else []),
         *(f"  {item['source']} -> {item['destination']}" for item in files),
         *(f"  {nic['type']} {nic['source']} ({nic['mac']})" for nic in nics),
         "The move keeps the source files and defines the destination shut off.",
@@ -95,6 +188,11 @@ def show_plan(ctx: click.Context, plan: MovePlan) -> None:
             "source": plan.source,
             "destination": plan.destination,
             "transfer_host": plan.transfer_host,
+            "machine_type": target_machine,
+            "emulator": target_emulator,
+            "cpu_mode": cpu_mode,
+            "ejected_cdroms": ejected_cdroms,
+            "video_models": target_video_models,
             "available_bytes": plan.available,
             "estimated_bytes": estimated,
             "files": files,
@@ -119,10 +217,49 @@ def show_plan(ctx: click.Context, plan: MovePlan) -> None:
     "--transfer-host", help="Destination SSH endpoint as seen from the source."
 )
 @click.option(
-    "--map-network", multiple=True, metavar="SOURCE=DEST", help="Map a libvirt network."
+    "--map-network",
+    multiple=True,
+    metavar="SOURCE=DEST",
+    help="Map a libvirt network (DEST, 'network:DEST', or 'bridge:DEST').",
 )
 @click.option(
-    "--map-bridge", multiple=True, metavar="SOURCE=DEST", help="Map a Linux bridge."
+    "--map-bridge",
+    multiple=True,
+    metavar="SOURCE=DEST",
+    help="Map a Linux bridge (DEST, 'bridge:DEST', or 'network:DEST').",
+)
+@click.option(
+    "--default-network",
+    metavar="DEST",
+    help="Fallback destination network for unmapped NICs (NAME, 'network:NAME', or 'bridge:NAME').",
+)
+@click.option(
+    "--allow-host-passthrough",
+    is_flag=True,
+    help="Allow moving guests with host-passthrough CPU configuration.",
+)
+@click.option(
+    "--eject-cdrom",
+    is_flag=True,
+    help="Detach attached CD-ROM media in the destination definition.",
+)
+@click.option(
+    "--machine-type",
+    help="Override the destination QEMU machine type within the same chipset family.",
+)
+@click.option(
+    "--emulator",
+    help="Override the destination emulator binary path, or pass 'auto'.",
+)
+@click.option(
+    "--cpu-mode",
+    type=click.Choice(["host-passthrough", "host-model"]),
+    help="Reset destination CPU mode for a cold boot (for example across CPU vendors).",
+)
+@click.option(
+    "--video",
+    type=click.Choice(["virtio", "vga", "qxl", "bochs", "none"]),
+    help="Override destination video device model types (for example cirrus to virtio).",
 )
 @click.option(
     "--timeout",
@@ -154,11 +291,19 @@ def move(
     transfer_host: str | None,
     map_network: tuple[str, ...],
     map_bridge: tuple[str, ...],
+    default_network: str | None,
+    allow_host_passthrough: bool,
+    eject_cdrom: bool,
+    machine_type: str | None,
+    emulator: str | None,
+    cpu_mode: str | None,
+    video: str | None,
     timeout: int,
     transfer_timeout: int,
     journal: str | None,
 ) -> None:
     """Move a shut-off VM between libvirt hosts and preserve its identity."""
+    validate_default_network_option(default_network)
     try:
         plan = build_plan(
             Host(source, timeout),
@@ -168,6 +313,13 @@ def move(
             ssh_endpoint(transfer_host or destination),
             read_mappings(map_network, map_bridge),
             transfer_timeout,
+            allow_host_passthrough=allow_host_passthrough,
+            eject_cdrom=eject_cdrom,
+            machine_type=machine_type,
+            emulator=emulator,
+            cpu_mode=cpu_mode,
+            video=video,
+            default_network=default_network,
         )
         if dry_run:
             show_plan(ctx, plan)

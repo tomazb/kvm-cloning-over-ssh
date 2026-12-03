@@ -23,9 +23,28 @@ class SecurityValidator:
     """Security validation utilities."""
 
     # Valid patterns for various inputs
-    VM_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
+    VM_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$")
     HOSTNAME_PATTERN = re.compile(r"^[a-zA-Z0-9.-]+$")
-    SNAPSHOT_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
+    SNAPSHOT_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$")
+
+    @staticmethod
+    def _validate_dotted_name(name: str, label: str) -> str:
+        if not name or not isinstance(name, str):
+            raise ValidationError(f"{label} must be a non-empty string")
+
+        if len(name) > 64:
+            raise ValidationError(f"{label} must be 64 characters or less")
+
+        if (
+            not SecurityValidator.VM_NAME_PATTERN.fullmatch(name)
+            or ".." in name
+            or name.endswith(".")
+        ):
+            raise ValidationError(
+                f"{label} can only contain letters, numbers, underscores, hyphens, and single interior dots, and cannot start with a dot or hyphen"
+            )
+
+        return name
 
     @staticmethod
     def validate_vm_name(name: str) -> str:
@@ -41,18 +60,7 @@ class SecurityValidator:
         Raises:
             ValidationError: If VM name is invalid
         """
-        if not name or not isinstance(name, str):
-            raise ValidationError("VM name must be a non-empty string")
-
-        if len(name) > 64:
-            raise ValidationError("VM name must be 64 characters or less")
-
-        if not SecurityValidator.VM_NAME_PATTERN.match(name):
-            raise ValidationError(
-                "VM name can only contain letters, numbers, underscores, and hyphens"
-            )
-
-        return name
+        return SecurityValidator._validate_dotted_name(name, "VM name")
 
     @staticmethod
     def validate_hostname(hostname: str) -> str:
@@ -121,18 +129,7 @@ class SecurityValidator:
         Raises:
             ValidationError: If snapshot name is invalid
         """
-        if not name or not isinstance(name, str):
-            raise ValidationError("Snapshot name must be a non-empty string")
-
-        if len(name) > 64:
-            raise ValidationError("Snapshot name must be 64 characters or less")
-
-        if not SecurityValidator.SNAPSHOT_NAME_PATTERN.match(name):
-            raise ValidationError(
-                "Snapshot name can only contain letters, numbers, underscores, and hyphens"
-            )
-
-        return name
+        return SecurityValidator._validate_dotted_name(name, "Snapshot name")
 
     @staticmethod
     def sanitize_path(path: str, base_dir: str | None = None) -> str:

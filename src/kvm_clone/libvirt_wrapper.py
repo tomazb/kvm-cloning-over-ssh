@@ -244,6 +244,7 @@ class LibvirtWrapper:
                             size=disk_size,
                             format=disk_format,
                             target=disk_target,
+                            device=disk_elem.get("device", "disk"),
                         )
                     )
 

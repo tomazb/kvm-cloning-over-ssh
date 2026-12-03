@@ -51,6 +51,7 @@ class DiskInfo:
     format: str
     target: str
     backing_file: str | None = None
+    device: str = "disk"
 
 
 @dataclass
@@ -93,9 +94,14 @@ class CloneOptions:
     verify: bool = True
     preserve_mac: bool = False
     network_config: dict[str, Any] | None = None
+    network_mappings: dict[tuple[str, str], tuple[str, str]] = field(
+        default_factory=dict
+    )
+    default_network: str | None = None
     bandwidth_limit: str | None = None
     staged: bool = False
     resume: str | None = None
+    eject_cdrom: bool = False
 
 
 @dataclass

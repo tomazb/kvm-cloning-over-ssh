@@ -98,9 +98,12 @@ class KVMCloneClient:
         verify: bool = True,
         preserve_mac: bool = False,
         network_config: dict[str, Any] | None = None,
+        network_mappings: dict[tuple[str, str], tuple[str, str]] | None = None,
+        default_network: str | None = None,
         bandwidth_limit: str | None = None,
         staged: bool = False,
         resume: str | None = None,
+        eject_cdrom: bool = False,
         progress_callback: Callable[[ProgressInfo], None] | None = None,
     ) -> CloneResult:
         """
@@ -118,9 +121,12 @@ class KVMCloneClient:
             verify: Verify integrity after transfer
             preserve_mac: Preserve MAC addresses
             network_config: Custom network configuration
+            network_mappings: Explicit network/bridge mappings keyed by (kind, name)
+            default_network: Fallback destination network for unmapped NICs
             bandwidth_limit: Rate limit per remote rsync transfer
             staged: Stage and verify files before defining the clone
             resume: Operation ID of a staged clone to resume
+            eject_cdrom: Detach CD-ROM media in the cloned VM definition
             progress_callback: Callback for progress updates
 
         Returns:
@@ -135,6 +141,8 @@ class KVMCloneClient:
             verify=verify,
             preserve_mac=preserve_mac,
             network_config=network_config,
+            network_mappings=dict(network_mappings or {}),
+            default_network=default_network,
             bandwidth_limit=(
                 bandwidth_limit
                 if bandwidth_limit is not None
@@ -142,6 +150,7 @@ class KVMCloneClient:
             ),
             staged=staged,
             resume=resume,
+            eject_cdrom=eject_cdrom,
         )
 
         result = await self.cloner.clone(
