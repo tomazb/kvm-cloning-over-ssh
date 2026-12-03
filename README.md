@@ -163,6 +163,16 @@ kvm-clone clone source.example.com dest.example.com my-vm \
 The rate applies per remote disk transfer. Set `default_bandwidth_limit` in the
 configuration to supply a default for `clone`. Only network copies use the cap.
 
+### SSH aliases
+
+`clone` and `sync` use `Host`, `HostName`, `User`, `Port`, and `IdentityFile`
+from the controller's `~/.ssh/config`. An explicit `--ssh-key` or
+`ssh_key_path` selects the controller's key before alias identities.
+
+For a remote disk copy, the source host connects directly to the resolved
+destination address and port. Set up a trusted destination host key and
+credentials for that connection on the source host.
+
 ### Synchronize VMs
 
 ```bash

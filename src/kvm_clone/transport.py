@@ -11,6 +11,7 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -19,15 +20,26 @@ import paramiko
 from .constants import DEFAULT_CONNECTION_TTL, DEFAULT_MAX_CONNECTIONS
 from .exceptions import (
     AuthenticationError,
+    ConfigurationError,
     ConnectionError,
     SSHError,
+    ValidationError,
 )
 from .exceptions import (
     TimeoutError as OperationTimeoutError,
 )
 from .logging import logger
 from .models import SSHConnectionInfo, TransferStats
-from .security import SSHSecurity
+from .security import CommandBuilder, SecurityValidator, SSHSecurity
+
+
+@dataclass(frozen=True)
+class SSHHost:
+    alias: str
+    hostname: str
+    port: int
+    username: str | None
+    identity_files: tuple[str, ...]
 
 
 class SSHConnection:
@@ -41,9 +53,14 @@ class SSHConnection:
         key_path: str | None = None,
         timeout: int = 30,
         executor: ThreadPoolExecutor | None = None,
+        *,
+        host_alias: str | None = None,
+        identity_files: tuple[str, ...] = (),
     ):
         """Initialize SSH connection."""
         self.host = host
+        self.host_alias = host_alias or host
+        self.identity_files = identity_files
         self.port = port
         self.username = username
         self.key_path = key_path
@@ -108,6 +125,12 @@ class SSHConnection:
                 # Validate SSH key path for security
                 validated_key_path = SSHSecurity.validate_ssh_key_path(self.key_path)
                 connect_kwargs["key_filename"] = validated_key_path
+            elif self.identity_files:
+                connect_kwargs["key_filename"] = [
+                    SSHSecurity.validate_ssh_key_path(path)
+                    for path in self.identity_files
+                    if Path(path).expanduser().is_file()
+                ]
 
             if self.username:
                 connect_kwargs["username"] = self.username
@@ -295,15 +318,76 @@ class SSHTransport:
         self.connection_ttl = connection_ttl
         self.max_connections = max_connections
         self.max_workers = max_workers
-        self.connections: OrderedDict[str, SSHConnection] = OrderedDict()
+        config_path = Path.home() / ".ssh" / "config"
+        try:
+            self._ssh_config = paramiko.SSHConfig.from_path(str(config_path))
+        except FileNotFoundError:
+            self._ssh_config = paramiko.SSHConfig()
+        except (OSError, ValueError, paramiko.SSHException) as exc:
+            raise ConfigurationError(
+                f"Could not read SSH configuration {config_path}"
+            ) from exc
+        self.connections: OrderedDict[tuple[str, int, str | None], SSHConnection] = (
+            OrderedDict()
+        )
         self._executor = ThreadPoolExecutor(max_workers=max_workers)
+
+    def resolve_host(
+        self, host: str, port: int | None = None, username: str | None = None
+    ) -> SSHHost:
+        alias = SecurityValidator.validate_ssh_hostname(host)
+        entry = self._ssh_config.lookup(alias)
+        hostname = SecurityValidator.validate_ssh_hostname(
+            str(entry.get("hostname", alias))
+        )
+        try:
+            port = int(str(entry.get("port", 22))) if port is None else port
+        except ValueError as exc:
+            raise ValidationError(f"Invalid SSH port for {alias}") from exc
+        if not 1 <= port <= 65535:
+            raise ValidationError(f"Invalid SSH port for {alias}")
+        user = SecurityValidator.validate_ssh_username(
+            username if username is not None else entry.get("user")
+        )
+        identities: list[str] | str = entry.get("identityfile", [])
+        if isinstance(identities, str):
+            identities = [identities]
+        return SSHHost(
+            alias,
+            hostname,
+            port,
+            user,
+            tuple(path for path in identities if path.lower() != "none"),
+        )
+
+    def build_rsync_command(
+        self,
+        source_path: str,
+        dest_path: str,
+        dest_host: str,
+        *,
+        bandwidth_limit: str | None = None,
+        additional_options: list[str] | None = None,
+    ) -> str:
+        """Build a direct copy using the source host's SSH credentials."""
+        endpoint = self.resolve_host(dest_host)
+        return CommandBuilder.build_rsync_command(
+            source_path,
+            dest_path,
+            endpoint.hostname,
+            bandwidth_limit,
+            additional_options,
+            dest_port=endpoint.port,
+            dest_user=endpoint.username,
+        )
 
     @asynccontextmanager
     async def connect(
-        self, host: str, port: int = 22, username: str | None = None
+        self, host: str, port: int | None = None, username: str | None = None
     ) -> AsyncIterator[SSHConnection]:
         """Create a managed SSH connection."""
-        connection_key = f"{host}:{port}"
+        endpoint = self.resolve_host(host, port, username)
+        connection_key = (endpoint.alias, endpoint.port, endpoint.username)
 
         # Reuse existing connection if available and alive
         if connection_key in self.connections:
@@ -327,12 +411,14 @@ class SSHTransport:
 
         # Create new connection
         connection = SSHConnection(
-            host=host,
-            port=port,
-            username=username,
+            host=endpoint.hostname,
+            port=endpoint.port,
+            username=endpoint.username,
             key_path=self.key_path,
             timeout=self.timeout,
             executor=self._executor,
+            host_alias=endpoint.alias,
+            identity_files=endpoint.identity_files,
         )
 
         try:
@@ -379,7 +465,7 @@ class SSHTransport:
         self,
         host: str,
         command: str,
-        port: int = 22,
+        port: int | None = None,
         username: str | None = None,
         timeout: int | None = None,
     ) -> tuple[str, str, int]:
@@ -392,7 +478,7 @@ class SSHTransport:
         host: str,
         local_path: str,
         remote_path: str,
-        port: int = 22,
+        port: int | None = None,
         username: str | None = None,
         progress_callback: Callable[[int, int], None] | None = None,
     ) -> TransferStats:
@@ -409,10 +495,11 @@ class SSHTransport:
         logger.info("All SSH connections closed")
 
     def get_connection_info(
-        self, host: str, port: int = 22
+        self, host: str, port: int | None = None, username: str | None = None
     ) -> SSHConnectionInfo | None:
         """Get connection information for a host."""
-        connection_key = f"{host}:{port}"
+        endpoint = self.resolve_host(host, port, username)
+        connection_key = (endpoint.alias, endpoint.port, endpoint.username)
         if connection_key in self.connections:
             conn = self.connections[connection_key]
             return SSHConnectionInfo(

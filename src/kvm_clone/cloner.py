@@ -350,8 +350,8 @@ class VMCloner:
         """
         try:
             # Validate inputs
-            source_host = SecurityValidator.validate_hostname(source_host)
-            dest_host = SecurityValidator.validate_hostname(dest_host)
+            source_host = SecurityValidator.validate_ssh_hostname(source_host)
+            dest_host = SecurityValidator.validate_ssh_hostname(dest_host)
             new_vm_name = SecurityValidator.validate_vm_name(new_vm_name)
 
             # Generate destination path with path traversal protection
@@ -369,7 +369,7 @@ class VMCloner:
                     )
                 else:
                     # Remote copy using secure rsync command
-                    command = CommandBuilder.build_rsync_command(
+                    command = self.transport.build_rsync_command(
                         source_path=source_path,
                         dest_path=dest_path,
                         dest_host=dest_host,

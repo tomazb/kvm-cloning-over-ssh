@@ -12,7 +12,9 @@ import shlex
 import uuid
 import xml.etree.ElementTree as ET
 from datetime import datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote, urlencode
 
 if TYPE_CHECKING:
     import libvirt
@@ -68,7 +70,13 @@ class LibvirtWrapper:
         """Connect to libvirt on a remote host via SSH."""
         try:
             # Build libvirt URI for SSH connection
-            uri = f"qemu+ssh://{ssh_conn.username or 'root'}@{ssh_conn.host}/system"
+            alias = quote(ssh_conn.host_alias, safe=":")
+            address = f"[{alias}]" if ":" in alias else alias
+            user = quote(ssh_conn.username or "root", safe="")
+            query = {"no_tty": "1"}
+            if ssh_conn.key_path:
+                query["keyfile"] = str(Path(ssh_conn.key_path).expanduser())
+            uri = f"qemu+ssh://{user}@{address}:{ssh_conn.port}/system?{urlencode(query, quote_via=quote)}"
             current_time = asyncio.get_event_loop().time()
 
             # Check if we already have a connection
