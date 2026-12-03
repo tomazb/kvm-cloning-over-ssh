@@ -280,7 +280,7 @@ class CommandBuilder:
             address = f"[{host}]" if ":" in host else host
             prefix = f"{user}@" if user else ""
             dest_target = f"{prefix}{address}:{dest_path}"
-            cmd_parts.extend(["--secluded-args", "-e", shell])
+            cmd_parts.extend(["-s", "-e", shell])
 
         cmd_parts.extend(["--", source_path, dest_target])
         return shlex.join(cmd_parts)

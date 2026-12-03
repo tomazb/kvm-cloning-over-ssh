@@ -90,7 +90,7 @@ async def test_rsync_uses_resolved_receiver_with_strict_host_keys(
         assert "BatchMode=yes" in shell
         assert "HostName=storage.example.test" in shell
         assert shell[shell.index("-p") + 1] == "2222"
-        assert "--secluded-args" in command
+        assert "-s" in command
         assert command[-2:] == [
             "/source disk",
             "operator@storage.example.test:/target disk",
