@@ -13,6 +13,7 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
+from .clone_storage import clone_staged
 from .exceptions import (
     KVMCloneError,
     LibvirtError,
@@ -78,6 +79,36 @@ class VMCloner:
 
         try:
             CommandBuilder.validate_bandwidth_limit(clone_options.bandwidth_limit)
+            if clone_options.resume is not None:
+                try:
+                    operation_id = str(uuid.UUID(clone_options.resume))
+                except ValueError as exc:
+                    operation_id = ""
+                    raise ValidationError(
+                        "Resume requires a valid clone operation ID"
+                    ) from exc
+
+            if clone_options.staged or clone_options.resume is not None:
+                size = await clone_staged(
+                    self.transport,
+                    self.libvirt,
+                    source_host,
+                    dest_host,
+                    vm_name,
+                    new_vm_name,
+                    clone_options,
+                    operation_id,
+                )
+                return CloneResult(
+                    operation_id=operation_id,
+                    success=True,
+                    vm_name=vm_name,
+                    new_vm_name=new_vm_name,
+                    source_host=source_host,
+                    dest_host=dest_host,
+                    duration=(datetime.now() - start_time).total_seconds(),
+                    bytes_transferred=size,
+                )
 
             # Validate prerequisites
             validation = await self.validate_prerequisites(

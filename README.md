@@ -163,6 +163,25 @@ kvm-clone clone source.example.com dest.example.com my-vm \
 The rate applies per remote disk transfer. Set `default_bandwidth_limit` in the
 configuration to supply a default for `clone`. Only network copies use the cap.
 
+### Staged clone and resume
+
+Run this mode with a stopped source guest and regular raw or self-contained
+QCOW2 disks. Both hosts need GNU coreutils and rsync, the source needs
+`qemu-img` for QCOW2, and the target needs `findmnt` and `flock`.
+
+```bash
+kvm-clone clone source.example.com dest.example.com my-vm --staged
+kvm-clone clone source.example.com dest.example.com my-vm --resume <operation-id>
+```
+
+Keep the operation ID from the CLI output. Retry with the same hosts, guest
+name and clone options, including `--new-name` if used. The destination SSH
+account needs write access to the image pool. Use the same receiver account
+for the source-side rsync connection. `--staged --dry-run` checks the plan and
+available space. The clone publishes under `/var/lib/libvirt/images/<target-name>/`
+after copying and verifying one disk at a time, then defines the guest. The
+staged path checks file sizes and SHA-256 digests before publishing.
+
 ### SSH aliases
 
 `clone` and `sync` use `Host`, `HostName`, `User`, `Port`, and `IdentityFile`

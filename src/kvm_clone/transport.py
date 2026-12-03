@@ -7,6 +7,7 @@ This module handles SSH connections and secure data transfer between hosts.
 from __future__ import annotations
 
 import asyncio
+import shlex
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -174,6 +175,45 @@ class SSHConnection:
             )
             raise ConnectionError(str(e), self.host) from e
 
+    @asynccontextmanager
+    async def exclusive_file_lock(self, path: str) -> AsyncIterator[None]:
+        """Hold a target-side flock for the lifetime of an SSH channel."""
+        client = self.client
+        if client is None:
+            raise SSHError("Not connected", self.host, "flock")
+        command = shlex.join(
+            [
+                "flock",
+                "--nonblock",
+                "--",
+                path,
+                "sh",
+                "-c",
+                "echo locked; cat >/dev/null",
+            ]
+        )
+        try:
+            stdin, stdout, _ = await asyncio.to_thread(
+                client.exec_command, command, timeout=self.timeout
+            )
+        except (paramiko.SSHException, OSError) as exc:
+            raise SSHError(str(exc), self.host, "flock") from exc
+        try:
+            try:
+                status = (await asyncio.to_thread(stdout.readline)).strip()
+            except (paramiko.SSHException, OSError) as exc:
+                raise SSHError(str(exc), self.host, "flock") from exc
+            if status != "locked":
+                raise SSHError(
+                    f"Could not acquire clone lock {path}", self.host, "flock"
+                )
+            yield
+        finally:
+            try:
+                stdin.close()
+            finally:
+                stdout.channel.close()
+
     async def execute_command(
         self, command: str, timeout: int | None = None
     ) -> tuple[str, str, int]:
@@ -181,6 +221,7 @@ class SSHConnection:
         if not self.client:
             raise SSHError("Not connected", self.host, "command_execution")
 
+        cmd_timeout = timeout or self.timeout
         try:
             loop = asyncio.get_event_loop()
             executor = self._executor or None
@@ -188,21 +229,27 @@ class SSHConnection:
                 executor, self.client.exec_command, command
             )
 
-            # Wait for command completion with timeout
-            cmd_timeout = timeout or self.timeout
-            stdout_data = await asyncio.wait_for(
-                loop.run_in_executor(executor, stdout.read), timeout=cmd_timeout
-            )
-            stderr_data = await asyncio.wait_for(
-                loop.run_in_executor(executor, stderr.read), timeout=cmd_timeout
-            )
+            try:
+                # Wait for command completion with timeout
+                stdout_data = await asyncio.wait_for(
+                    loop.run_in_executor(executor, stdout.read), timeout=cmd_timeout
+                )
+                stderr_data = await asyncio.wait_for(
+                    loop.run_in_executor(executor, stderr.read), timeout=cmd_timeout
+                )
 
-            # Retrieve exit status without blocking event loop
-            exit_code = await loop.run_in_executor(
-                executor, stdout.channel.recv_exit_status
-            )
+                # Retrieve exit status without blocking event loop
+                exit_code = await loop.run_in_executor(
+                    executor, stdout.channel.recv_exit_status
+                )
 
-            return (stdout_data.decode("utf-8"), stderr_data.decode("utf-8"), exit_code)
+                return (
+                    stdout_data.decode("utf-8"),
+                    stderr_data.decode("utf-8"),
+                    exit_code,
+                )
+            finally:
+                stdout.channel.close()
 
         except asyncio.TimeoutError:
             logger.error(
