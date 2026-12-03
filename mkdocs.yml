@@ -61,6 +61,9 @@ nav:
   - Home: index.md
   - Functional Specification: specs/functional_spec.md
   - API Reference: api.md
+  - Cold moves:
+      - Overview: cold_move.md
+      - Transfer benchmarks: cold_move_transfer_benchmarks.md
 
 extra:
   social:

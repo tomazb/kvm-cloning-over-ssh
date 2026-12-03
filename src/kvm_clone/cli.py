@@ -16,10 +16,11 @@ from typing import Any
 import click
 import yaml
 
-from kvm_clone import KVMCloneClient, SyncOptions
+from kvm_clone import KVMCloneClient
 from kvm_clone.config import config_loader
 from kvm_clone.constants import DEFAULT_OPERATION_TIMEOUT
 from kvm_clone.exceptions import ConfigurationError, KVMCloneError
+from kvm_clone.move_cli import move, move_recover
 from kvm_clone.security import SSHSecurity
 
 # ASCII markers for terminal compatibility
@@ -301,14 +302,6 @@ def sync(
                 client_config["ssh_key_path"] = ssh_key
 
             async with KVMCloneClient(config=client_config, timeout=timeout) as client:
-                sync_options = SyncOptions(
-                    target_name=target_name,
-                    checkpoint=checkpoint,
-                    delta_only=delta_only,
-                    bandwidth_limit=bandwidth_limit,
-                    allow_disk_mismatch=allow_disk_mismatch,
-                )
-
                 if not ctx.obj["quiet"]:
                     click.echo(
                         f"Synchronizing VM '{vm_name}' from {source_host} to {dest_host}..."
@@ -318,7 +311,11 @@ def sync(
                     source_host=source_host,
                     dest_host=dest_host,
                     vm_name=vm_name,
-                    **sync_options.__dict__,
+                    target_name=target_name,
+                    checkpoint=checkpoint,
+                    delta_only=delta_only,
+                    bandwidth_limit=bandwidth_limit,
+                    allow_disk_mismatch=allow_disk_mismatch,
                     progress_callback=progress_callback
                     if not ctx.obj["quiet"]
                     else None,
@@ -472,6 +469,10 @@ def config_init(config_dir: str) -> None:
         yaml.dump(default_config, f, default_flow_style=False)
 
     click.echo(f"Configuration initialized at {config_file}")
+
+
+cli.add_command(move)
+cli.add_command(move_recover)
 
 
 if __name__ == "__main__":

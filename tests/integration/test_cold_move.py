@@ -1,0 +1,585 @@
+"""Exercise the CLI and recovery with two disposable host filesystems."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+from unittest.mock import AsyncMock
+from xml.etree import ElementTree as ET
+
+import pytest
+from click.testing import CliRunner
+
+from kvm_clone.cli import cli
+from kvm_clone.models import SyncResult
+from kvm_clone.move_host import Host, MoveError
+from kvm_clone.sync import VMSynchronizer
+
+GUEST_ID = "d1f23e94-ac95-4f4e-9ab1-6865dff2d887"
+MAC = "52:54:00:12:34:56"
+SOURCE_DISKS = ("/disk pool A/guest.raw", "/disk pool B/guest.raw")
+POOL = "/var/lib/libvirt/images"
+FIRMWARE = "/usr/share/edk2/OVMF_CODE.fd"
+NVRAM = "/var/lib/libvirt/nvram/guest.fd"
+ORIGINAL_XML = f"""<domain type="kvm">
+  <name>guest</name><uuid>{GUEST_ID}</uuid>
+  <os><type arch="x86_64" machine="pc-q35-rhel9.4.0">hvm</type></os>
+  <devices>
+    <disk type="file" device="disk">
+      <driver name="qemu" type="raw"/><source file="{SOURCE_DISKS[0]}"/><target dev="vda"/>
+    </disk>
+    <disk type="file" device="disk">
+      <driver name="qemu" type="raw"/><source file="{SOURCE_DISKS[1]}"/><target dev="vdb"/>
+    </disk>
+    <interface type="bridge"><mac address="{MAC}"/><source bridge="br-source"/></interface>
+  </devices>
+</domain>"""
+
+
+@dataclass
+class FixtureHost:
+    root: Path
+    machine_id: str
+    domain: str | None = None
+    state: str = "shut off"
+    autostart: bool = True
+    managed_save: str = "no"
+    snapshots: str = ""
+    checkpoints: str = ""
+    calls: list[tuple[str, ...]] = field(default_factory=list)
+
+    def path(self, remote_path: str) -> Path:
+        return self.root / remote_path.lstrip("/")
+
+    def create_file(self, remote_path: str, data: bytes) -> None:
+        path = self.path(remote_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+
+def domain_identifiers(xml: str) -> tuple[str | None, str | None]:
+    root = ET.fromstring(xml)
+    return root.findtext("name"), root.findtext("uuid")
+
+
+class TwoHosts:
+    def __init__(self, path: Path) -> None:
+        self.source = FixtureHost(path / "a", "a" * 32, ORIGINAL_XML)
+        self.target = FixtureHost(path / "b", "b" * 32)
+        self.source.create_file(SOURCE_DISKS[0], b"1" * 4096)
+        self.source.create_file(SOURCE_DISKS[1], b"2" * 4096)
+        self.source.path("/var/tmp").mkdir(parents=True)
+        self.target.path("/var/tmp").mkdir(parents=True)
+        self.target.path(POOL).mkdir(parents=True)
+        self.target.path("/sys/class/net/br-target/bridge").mkdir(parents=True)
+        self.target_has_qemu_img = True
+        self.copy_failure: str | None = None
+        self.corrupt_file: str | None = None
+        self.publish_failure = False
+        self.define_ack_lost = False
+        self.transfer_identity = self.target.machine_id
+        self.receiver_uid = 1000
+        self.available = 128 * 1024**2
+        self.copies: list[str] = []
+        self.runner = CliRunner()
+
+    def move(self, *args: str):
+        return self.runner.invoke(
+            cli,
+            [
+                "move",
+                "src",
+                "dst",
+                "guest",
+                "--map-bridge",
+                "br-source=br-target",
+                *args,
+            ],
+        )
+
+    def recover(self, journal: Path, *args: str):
+        return self.runner.invoke(cli, ["move-recover", str(journal), *args])
+
+    def run(
+        self,
+        endpoint: Host,
+        args: tuple[str, ...],
+        input_text: str | None,
+        allowed: tuple[int, ...],
+    ):
+        host = {"src": self.source, "dst": self.target}[endpoint.endpoint]
+        host.calls.append(args)
+        command = args[0]
+        if command == "cat":
+            assert args == ("cat", "/etc/machine-id")
+            return subprocess.CompletedProcess(args, 0, host.machine_id, "")
+        if command == "id":
+            assert args == ("id", "-u")
+            return subprocess.CompletedProcess(args, 0, "1000", "")
+        if command == "ssh":
+            assert args[-2] in {"dst", "dst-data"}
+            if args[-1] == "id -u":
+                return subprocess.CompletedProcess(args, 0, str(self.receiver_uid), "")
+            assert args[-1] == "cat /etc/machine-id"
+            return subprocess.CompletedProcess(args, 0, self.transfer_identity, "")
+        if command == "virsh":
+            assert args[:3] == ("virsh", "-c", "qemu:///system")
+            return subprocess.CompletedProcess(
+                args, 0, self.virsh(host, args[3:], input_text), ""
+            )
+        if command == "findmnt":
+            return subprocess.CompletedProcess(args, 0, "xfs", "")
+        if command == "realpath":
+            requested = host.path(args[-1])
+            scoped = requested.resolve(strict=True).relative_to(host.root)
+            return subprocess.CompletedProcess(args, 0, "/" + str(scoped), "")
+        if command == "df":
+            return subprocess.CompletedProcess(
+                args, 0, f"Avail\n{self.available}\n", ""
+            )
+        if args == ("qemu-img", "--version"):
+            if host is self.target and not self.target_has_qemu_img:
+                raise MoveError("qemu-img is unavailable on the destination")
+            return subprocess.CompletedProcess(args, 0, "qemu-img fixture", "")
+        if command == "qemu-img" and args[-2] == "qcow2":
+            result = subprocess.run(
+                [*args[:-1], str(host.path(args[-1]))],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if result.returncode not in allowed:
+                raise MoveError(result.stderr)
+            return result
+        if command == "qemu-img":
+            assert args[1] == "info" and args[-2] == "raw"
+            size = host.path(args[-1]).stat().st_size
+            return subprocess.CompletedProcess(
+                args, 0, json.dumps({"format": "raw", "virtual-size": size}), ""
+            )
+        if command == "rsync":
+            if args[1] == "--version":
+                return subprocess.CompletedProcess(args, 0, "rsync fixture", "")
+            assert host is self.source
+            assert "-sptS" in args and "--partial-dir=.rsync-partial" in args
+            src, target = args[-2:]
+            remote, path = target.split(":", 1)
+            assert remote in {"dst", "dst-data"}
+            self.copies.append(src)
+            if src == self.copy_failure:
+                raise MoveError("injected rsync interruption")
+            shutil.copyfile(host.path(src), self.target.path(path))
+            if src == self.corrupt_file:
+                self.target.path(path).write_bytes(b"x" * host.path(src).stat().st_size)
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if command == "mv" and self.publish_failure:
+            raise MoveError("injected mv failure")
+        if command == "sync":
+            # Other commands act on real temporary files; no fixture needs syncfs.
+            return subprocess.CompletedProcess(args, 0, "", "")
+        assert command in {
+            "test",
+            "stat",
+            "sha256sum",
+            "readlink",
+            "ln",
+            "rm",
+            "ls",
+            "chmod",
+            "mkdir",
+            "mv",
+        }
+        argv = [str(host.path(arg)) if arg.startswith("/") else arg for arg in args]
+        result = subprocess.run(argv, capture_output=True, text=True, check=False)
+        if command == "readlink" and result.returncode == 0:
+            # Marker targets are relative operation identifiers.
+            assert not result.stdout.startswith("/")
+        if result.returncode not in allowed:
+            raise MoveError(
+                f"{endpoint.endpoint}: {command} exited {result.returncode}: {result.stderr}"
+            )
+        return result
+
+    def virsh(self, host: FixtureHost, args: tuple[str, ...], xml: str | None) -> str:
+        action = args[0]
+        if action == "list":
+            if host.domain is None:
+                return ""
+            return domain_identifiers(host.domain)[1] or ""
+        if action == "define":
+            assert args == ("define", "--validate", "/dev/stdin")
+            assert xml is not None
+            assert host.domain is None
+            if host is self.target:
+                assert self.source.domain is None, "two startable copies of the guest"
+            host.domain = xml
+            host.autostart = False
+            if host is self.target and self.define_ack_lost:
+                self.define_ack_lost = False
+                raise MoveError("connection lost after define")
+            return "Domain defined"
+        if action == "domcapabilities":
+            assert "--machine" in args
+            return "<domainCapabilities/>"
+        assert host.domain is not None
+        if action == "dominfo":
+            name, uid = domain_identifiers(host.domain)
+            return (
+                f"Name: {name}\nUUID: {uid}\nPersistent: yes\nState: {host.state}\n"
+                f"Autostart: {'enable' if host.autostart else 'disable'}\n"
+                f"Managed save: {host.managed_save}\n"
+            )
+        if action == "dumpxml":
+            return host.domain
+        if action == "snapshot-list":
+            return host.snapshots
+        if action == "checkpoint-list":
+            return host.checkpoints
+        if action == "undefine":
+            if ET.fromstring(host.domain).find("./os/nvram") is not None:
+                assert "--keep-nvram" in args
+            assert host.state == "shut off"
+            host.domain = None
+            return ""
+        if action == "autostart":
+            host.autostart = "--disable" not in args
+            return ""
+        raise AssertionError(f"Unexpected {action}")
+
+
+@pytest.fixture()
+def hosts(monkeypatch, tmp_path):
+    pair = TwoHosts(tmp_path)
+
+    def run(host, *args, input_text=None, allowed=(0,), timeout=None):
+        return pair.run(host, args, input_text, allowed)
+
+    monkeypatch.setattr(Host, "run", run)
+    return pair
+
+
+@pytest.mark.integration
+def test_plan_and_move_preserve_identity_and_uefi(hosts, tmp_path):
+    root = ET.fromstring(ORIGINAL_XML)
+    os_xml = root.find("os")
+    ET.SubElement(os_xml, "loader", readonly="yes", type="pflash").text = FIRMWARE
+    ET.SubElement(os_xml, "nvram").text = NVRAM
+    hosts.source.domain = ET.tostring(root, encoding="unicode")
+    hosts.source.create_file(FIRMWARE, b"firmware")
+    hosts.target.create_file(FIRMWARE, b"firmware")
+    hosts.source.create_file(NVRAM, b"UEFI variables")
+
+    journal = tmp_path / "move.json"
+    result = hosts.runner.invoke(
+        cli,
+        [
+            "--output",
+            "json",
+            "move",
+            "src",
+            "dst",
+            "guest",
+            "--dry-run",
+            "--transfer-host",
+            "dst-data",
+            "--map-bridge",
+            "br-source=br-target",
+            "--journal",
+            str(journal),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert not journal.exists()
+    assert hosts.source.domain is not None and hosts.target.domain is None
+    assert hosts.copies == []
+    plan = json.loads(result.stdout)
+    assert plan["transfer_host"] == "dst-data"
+    assert plan["interfaces"] == [{"mac": MAC, "source": "br-target", "type": "bridge"}]
+    assert [Path(file["destination"]).name for file in plan["files"]] == [
+        "vda.raw",
+        "vdb.raw",
+        "nvram.fd",
+    ]
+
+    result = hosts.move("--journal", str(journal), "--transfer-host", "dst-data")
+    assert result.exit_code == 0, result.output
+    assert json.loads(journal.read_text())["phase"] == "complete"
+    assert journal.stat().st_mode & 0o777 == 0o600
+    assert hosts.source.domain is None
+    assert not hosts.target.autostart
+    assert hosts.target.state == "shut off"
+    dest = ET.fromstring(hosts.target.domain)
+    assert domain_identifiers(hosts.target.domain) == ("guest", GUEST_ID)
+    assert dest.find("./devices/interface/mac").get("address") == MAC
+    assert dest.find("./devices/interface/source").get("bridge") == "br-target"
+    dest_paths = [disk.get("file") for disk in dest.findall("./devices/disk/source")]
+    assert len(set(dest_paths)) == 2
+    for original, moved in zip(SOURCE_DISKS, dest_paths):
+        assert (
+            hosts.target.path(moved).read_bytes()
+            == hosts.source.path(original).read_bytes()
+        )
+    assert (
+        hosts.target.path(dest.findtext("./os/nvram")).read_bytes() == b"UEFI variables"
+    )
+    assert hosts.source.path(NVRAM).read_bytes() == b"UEFI variables"
+    assert list(hosts.source.path("/var/tmp").glob("*")) == []
+    assert any(
+        call[0] == "rsync" and call[-1].startswith("dst-data:")
+        for call in hosts.source.calls
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("attribute", "value", "error"),
+    [
+        ("state", "running", "persistent, shut-off guest"),
+        ("managed_save", "yes", "managed-save"),
+        ("snapshots", "snap1", "snapshot or checkpoint"),
+        ("checkpoints", "check1", "snapshot or checkpoint"),
+    ],
+)
+def test_refuses_unsafe_source_state(hosts, tmp_path, attribute, value, error):
+    setattr(hosts.source, attribute, value)
+    journal = tmp_path / "move.json"
+    result = hosts.move("--journal", str(journal))
+    assert result.exit_code == 1
+    assert error in result.output
+    assert not journal.exists() and hosts.copies == []
+    assert hosts.source.domain == ORIGINAL_XML
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("failure", ["copy", "checksum", "publish"])
+def test_failed_transfer_is_resumable(hosts, tmp_path, failure):
+    journal = tmp_path / "move.json"
+    if failure == "copy":
+        hosts.copy_failure = SOURCE_DISKS[1]
+    elif failure == "checksum":
+        hosts.corrupt_file = SOURCE_DISKS[1]
+    else:
+        hosts.publish_failure = True
+    result = hosts.move("--journal", str(journal))
+    assert result.exit_code == 1
+    assert str(journal) in result.output
+    assert hosts.source.domain is None and hosts.target.domain is None
+    assert json.loads(journal.read_text())["phase"] == "fenced"
+    hosts.copy_failure = None
+    hosts.corrupt_file = None
+    hosts.publish_failure = False
+    result = hosts.recover(journal)
+    assert result.exit_code == 0, result.output
+    assert hosts.source.domain is None and hosts.target.domain is not None
+    assert json.loads(journal.read_text())["phase"] == "complete"
+
+
+@pytest.mark.integration
+def test_rollback_restores_source_xml_and_autostart(hosts, tmp_path):
+    journal = tmp_path / "move.json"
+    hosts.copy_failure = SOURCE_DISKS[1]
+    assert hosts.move("--journal", str(journal)).exit_code == 1
+    result = hosts.recover(journal, "--rollback")
+    assert result.exit_code == 0, result.output
+    assert hosts.source.domain == ORIGINAL_XML
+    assert hosts.source.autostart
+    assert hosts.target.domain is None
+    assert hosts.recover(journal, "--rollback").exit_code == 0
+    assert hosts.recover(journal).exit_code == 1
+
+
+@pytest.mark.integration
+def test_resume_after_destination_define_ack_is_lost(hosts, tmp_path):
+    journal = tmp_path / "move.json"
+    hosts.define_ack_lost = True
+    assert hosts.move("--journal", str(journal)).exit_code == 1
+    assert hosts.source.domain is None and hosts.target.domain is not None
+    assert json.loads(journal.read_text())["phase"] == "defining"
+    copied = hosts.copies.copy()
+    result = hosts.recover(journal, "--rollback")
+    assert result.exit_code == 1
+    assert "Destination definition was attempted" in result.output
+    # The destination may have been started out of band after it was defined.
+    os_xml = ET.fromstring(hosts.target.domain)
+    disk = os_xml.find("./devices/disk/source").get("file")
+    hosts.target.path(disk).write_bytes(b"new guest data")
+    assert hosts.recover(journal).exit_code == 0
+    assert hosts.copies == copied
+    assert hosts.target.path(disk).read_bytes() == b"new guest data"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "backing",
+        "space",
+        "existing",
+        "wrong_receiver",
+        "wrong_receiver_user",
+        "root_receiver_user",
+        "mac",
+    ],
+)
+def test_preflight_leaves_both_hosts_alone(hosts, tmp_path, problem):
+    if problem == "backing":
+        root = ET.fromstring(hosts.source.domain)
+        ET.SubElement(root.find("./devices/disk"), "backingStore", type="file")
+        hosts.source.domain = ET.tostring(root, encoding="unicode")
+    elif problem == "space":
+        hosts.available = 4096
+    elif problem == "existing":
+        target_file = hosts.target.path(f"{POOL}/guest-{GUEST_ID}/existing")
+        target_file.parent.mkdir()
+        target_file.write_text("existing data")
+    elif problem == "mac":
+        other_xml = ORIGINAL_XML.replace(
+            GUEST_ID, "412ec8d4-8b78-43c2-9d4c-e6ef63b16bd9"
+        )
+        hosts.target.domain = other_xml.replace(
+            "<name>guest</name>", "<name>other</name>"
+        )
+    elif problem == "wrong_receiver_user":
+        hosts.receiver_uid = 1001
+    elif problem == "root_receiver_user":
+        hosts.receiver_uid = 0
+    else:
+        hosts.transfer_identity = "c" * 32
+    xml = hosts.source.domain
+    journal = tmp_path / "move.json"
+    assert hosts.move("--journal", str(journal)).exit_code == 1
+    assert hosts.source.domain == xml and not journal.exists() and not hosts.copies
+    if problem == "existing":
+        assert target_file.read_text() == "existing data"
+
+
+@pytest.mark.integration
+def test_sync_cli_forwards_default_parallelism(monkeypatch):
+    workflow = AsyncMock(
+        return_value=SyncResult("operation", True, "guest", "src", "dst", 0.0, 0, 0)
+    )
+    monkeypatch.setattr(VMSynchronizer, "sync", workflow)
+    result = CliRunner().invoke(cli, ["sync", "src", "dst", "guest"])
+    assert result.exit_code == 0, result.output
+    assert workflow.await_args.kwargs["sync_options"].parallel > 0
+
+
+@pytest.mark.integration
+def test_waits_for_another_destination_cutover(hosts, tmp_path):
+    lock = hosts.target.path("/var/tmp/kvm-clone-move-define.lock")
+    lock.symlink_to("another-operation")
+    journal = tmp_path / "move.json"
+    result = hosts.move("--journal", str(journal))
+    assert result.exit_code == 1
+    assert "another destination cutover is in progress" in result.output
+    assert hosts.target.domain is None and lock.is_symlink()
+    copied = hosts.copies.copy()
+    lock.unlink()
+    assert hosts.recover(journal).exit_code == 0
+    assert hosts.copies == copied
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("qemu-img") is None, reason="qemu-img is required")
+@pytest.mark.parametrize("overlay", [False, True])
+def test_actual_qcow2_images_are_inspected_and_checked(hosts, tmp_path, overlay):
+    root = ET.fromstring(ORIGINAL_XML)
+    first = root.find("./devices/disk")
+    path = "/disk pool A/guest.qcow2"
+    first.find("source").set("file", path)
+    first.find("driver").set("type", "qcow2")
+    hosts.source.domain = ET.tostring(root, encoding="unicode")
+    original = hosts.source.path(path)
+    if overlay:
+        base = original.parent / "base.qcow2"
+        subprocess.run(
+            ["qemu-img", "create", "-f", "qcow2", str(base), "32M"],
+            check=True,
+            capture_output=True,
+        )
+        args = ["-F", "qcow2", "-b", base.name, original.name]
+    else:
+        args = [original.name, "32M"]
+    subprocess.run(
+        ["qemu-img", "create", "-f", "qcow2", *args],
+        cwd=original.parent,
+        check=True,
+        capture_output=True,
+    )
+    journal = tmp_path / "move.json"
+    result = hosts.move("--journal", str(journal))
+    if overlay:
+        assert result.exit_code == 1
+        assert "requires a standalone" in result.output
+        assert not journal.exists()
+    else:
+        assert result.exit_code == 0, result.output
+        target_image = hosts.target.path(f"{POOL}/guest-{GUEST_ID}/vda.qcow2")
+        assert original.read_bytes() == target_image.read_bytes()
+        assert any(call[:2] == ("qemu-img", "check") for call in hosts.target.calls)
+
+
+@pytest.mark.integration
+def test_missing_destination_qemu_img_keeps_source_defined(hosts, tmp_path):
+    hosts.target_has_qemu_img = False
+    journal = tmp_path / "move.json"
+    result = hosts.move("--journal", str(journal))
+    assert result.exit_code == 1
+    assert "qemu-img is unavailable on the destination" in result.output
+    assert hosts.source.domain == ORIGINAL_XML
+    assert not journal.exists()
+    assert not hosts.copies
+
+
+@pytest.mark.integration
+def test_rollback_allows_unrelated_destination_name_collision(hosts, tmp_path):
+    journal = tmp_path / "move.json"
+    hosts.copy_failure = SOURCE_DISKS[1]
+    result = hosts.move("--journal", str(journal))
+    assert result.exit_code == 1, result.output
+    assert hosts.source.domain is None
+    other = ORIGINAL_XML.replace(GUEST_ID, "412ec8d4-8b78-43c2-9d4c-e6ef63b16bd9")
+    other = other.replace(MAC, "52:54:00:00:00:01")
+    hosts.target.domain = other
+
+    result = hosts.recover(journal, "--rollback")
+    assert result.exit_code == 0, result.output
+    assert hosts.source.domain == ORIGINAL_XML
+    assert hosts.target.domain == other
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "device_xml",
+    [
+        '<serial type="unix"><source mode="connect" path="/run/guest-console.sock"/></serial>',
+        '<parallel type="dev"><source path="/dev/parport0"/></parallel>',
+        '<console type="pty"><log file="/var/log/guest-console.log"/></console>',
+    ],
+)
+def test_preflight_rejects_host_bound_character_devices(hosts, tmp_path, device_xml):
+    root = ET.fromstring(ORIGINAL_XML)
+    devices = root.find("devices")
+    assert devices is not None
+    devices.append(ET.fromstring(device_xml))
+    hosts.source.domain = ET.tostring(root, encoding="unicode")
+    xml = hosts.source.domain
+    journal = tmp_path / "move.json"
+    result = hosts.move("--journal", str(journal))
+    assert result.exit_code == 1
+    assert "require destination configuration" in result.output
+    assert hosts.source.domain == xml and not journal.exists() and not hosts.copies
+
+
+@pytest.mark.integration
+def test_preflight_allows_standard_pty_serial_console(hosts):
+    root = ET.fromstring(ORIGINAL_XML)
+    devices = root.find("devices")
+    assert devices is not None
+    devices.append(ET.fromstring('<serial type="pty"><target port="0"/></serial>'))
+    hosts.source.domain = ET.tostring(root, encoding="unicode")
+    result = hosts.move("--dry-run")
+    assert result.exit_code == 0, result.output

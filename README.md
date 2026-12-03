@@ -33,6 +33,20 @@ kvm-clone list host1 host2
 kvm-clone --help
 ```
 
+## Cold moves
+
+Use the cold-move workflow to relocate a shut-off persistent guest with local disk
+images while preserving its name, UUID, and MAC addresses.
+
+```bash
+kvm-clone move source-host dest-host vm-name --dry-run
+kvm-clone move source-host dest-host vm-name
+```
+
+The move keeps the source disks and registers an inactive destination guest.
+See the [cold-move guide](docs/cold_move.md) for supported guests, SSH setup,
+storage and network mapping, cutover checks, and recovery.
+
 ## 📋 Features
 
 ### ✅ Implemented
