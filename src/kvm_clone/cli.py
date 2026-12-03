@@ -16,7 +16,7 @@ from typing import Any
 import click
 import yaml
 
-from kvm_clone import CloneOptions, KVMCloneClient, SyncOptions
+from kvm_clone import KVMCloneClient, SyncOptions
 from kvm_clone.config import config_loader
 from kvm_clone.constants import DEFAULT_OPERATION_TIMEOUT
 from kvm_clone.exceptions import ConfigurationError, KVMCloneError
@@ -146,6 +146,9 @@ def cli(
 @click.option("--ssh-key", "-k", help="SSH private key path")
 @click.option("--preserve-mac", is_flag=True, help="Preserve MAC addresses")
 @click.option(
+    "--bandwidth-limit", "-b", help='Rate limit per remote disk transfer (e.g., "100M")'
+)
+@click.option(
     "--network-config",
     type=click.Path(exists=True),
     help="Custom network configuration file",
@@ -166,6 +169,7 @@ def clone(
     ssh_key: str | None,
     preserve_mac: bool,
     network_config: str | None,
+    bandwidth_limit: str | None,
 ) -> None:
     """Clone a virtual machine from source to destination host."""
 
@@ -188,17 +192,6 @@ def clone(
                 client_config["ssh_key_path"] = ssh_key
 
             async with KVMCloneClient(config=client_config, timeout=timeout) as client:
-                clone_options = CloneOptions(
-                    new_name=new_name,
-                    force=force,
-                    dry_run=dry_run,
-                    parallel=parallel,
-                    compress=compress,
-                    verify=verify,
-                    preserve_mac=preserve_mac,
-                    network_config=network_cfg,
-                )
-
                 if not ctx.obj["quiet"]:
                     click.echo(
                         f"Cloning VM '{vm_name}' from {source_host} to {dest_host}..."
@@ -208,7 +201,15 @@ def clone(
                     source_host=source_host,
                     dest_host=dest_host,
                     vm_name=vm_name,
-                    **clone_options.__dict__,
+                    new_name=new_name,
+                    force=force,
+                    dry_run=dry_run,
+                    parallel=parallel,
+                    compress=compress,
+                    verify=verify,
+                    preserve_mac=preserve_mac,
+                    network_config=network_cfg,
+                    bandwidth_limit=bandwidth_limit,
                     progress_callback=progress_callback
                     if not ctx.obj["quiet"]
                     else None,

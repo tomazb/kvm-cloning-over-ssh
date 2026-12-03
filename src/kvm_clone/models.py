@@ -93,6 +93,7 @@ class CloneOptions:
     verify: bool = True
     preserve_mac: bool = False
     network_config: dict[str, Any] | None = None
+    bandwidth_limit: str | None = None
 
 
 @dataclass

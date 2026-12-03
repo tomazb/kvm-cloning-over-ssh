@@ -77,6 +77,8 @@ class VMCloner:
         )
 
         try:
+            CommandBuilder.validate_bandwidth_limit(clone_options.bandwidth_limit)
+
             # Validate prerequisites
             validation = await self.validate_prerequisites(
                 source_host, dest_host, vm_name, clone_options
@@ -160,6 +162,7 @@ class VMCloner:
                             new_vm_name,
                             progress_callback,
                             operation_id,
+                            bandwidth_limit=clone_options.bandwidth_limit,
                         )
                         return (disk.path, dest_path, disk.size)
 
@@ -328,6 +331,8 @@ class VMCloner:
         new_vm_name: str,
         progress_callback: Callable[[ProgressInfo], None] | None,
         operation_id: str,
+        *,
+        bandwidth_limit: str | None = None,
     ) -> str:
         """
         Transfer a disk image from source to destination.
@@ -368,6 +373,7 @@ class VMCloner:
                         source_path=source_path,
                         dest_path=dest_path,
                         dest_host=dest_host,
+                        bandwidth_limit=bandwidth_limit,
                     )
 
                 _stdout, stderr, exit_code = await source_conn.execute_command(command)
