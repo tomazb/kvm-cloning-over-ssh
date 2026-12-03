@@ -23,8 +23,8 @@ destination guest with autostart disabled.
   destination account needs write access to the destination storage directory
   and permission to define domains. The source's rsync receiver account needs
   access to the private staging directory created by the destination account.
-  Preflight verifies that both routes reach the same host and that the receiver
-  uses the destination account or runs as root.
+  Preflight verifies that both routes reach the same host and use the same
+  destination SSH account.
 - Prepare an existing destination image directory on a local filesystem.
   Configure QEMU file ownership and the host's SELinux policy for that pool
   before moving a guest. The move runs restorecon on published files when

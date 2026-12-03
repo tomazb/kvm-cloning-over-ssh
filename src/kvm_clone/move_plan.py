@@ -408,9 +408,9 @@ def check_receiver(
             f"The rsync receiver {transfer_host!r} resolves to a different host"
         )
     receiver_uid = source.uid(transfer_host)
-    if receiver_uid != 0 and receiver_uid != target.uid():
+    if receiver_uid != target.uid():
         raise MoveError(
-            f"The rsync receiver {transfer_host!r} cannot write to the private staging directory. "
+            f"The rsync receiver {transfer_host!r} uses a different account than controller SSH. "
             "Use the same destination account for controller SSH and rsync."
         )
 

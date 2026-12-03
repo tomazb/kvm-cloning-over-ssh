@@ -414,7 +414,15 @@ def test_resume_after_destination_define_ack_is_lost(hosts, tmp_path):
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "problem",
-    ["backing", "space", "existing", "wrong_receiver", "wrong_receiver_user", "mac"],
+    [
+        "backing",
+        "space",
+        "existing",
+        "wrong_receiver",
+        "wrong_receiver_user",
+        "root_receiver_user",
+        "mac",
+    ],
 )
 def test_preflight_leaves_both_hosts_alone(hosts, tmp_path, problem):
     if problem == "backing":
@@ -436,6 +444,8 @@ def test_preflight_leaves_both_hosts_alone(hosts, tmp_path, problem):
         )
     elif problem == "wrong_receiver_user":
         hosts.receiver_uid = 1001
+    elif problem == "root_receiver_user":
+        hosts.receiver_uid = 0
     else:
         hosts.transfer_identity = "c" * 32
     xml = hosts.source.domain
