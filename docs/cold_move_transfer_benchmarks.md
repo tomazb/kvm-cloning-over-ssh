@@ -99,8 +99,8 @@ resends the whole file and discards the partial basis for that transfer.
 
 ## Sources
 
-- [Cold-move staging and verification](https://github.com/tomazb/kvm-cloning-over-ssh/blob/ce7dee1/src/kvm_clone/move.py#L179-L260)
-- [Rsync transfer flags in the move command](https://github.com/tomazb/kvm-cloning-over-ssh/blob/ce7dee1/src/kvm_clone/move_host.py#L178-L191)
+- [Cold-move staging and verification](https://github.com/tomazb/kvm-cloning-over-ssh/blob/master/src/kvm_clone/move.py)
+- [Rsync transfer flags in the move command](https://github.com/tomazb/kvm-cloning-over-ssh/blob/master/src/kvm_clone/move_host.py)
 - [Rsync manual](https://download.samba.org/pub/rsync/rsync.1)
 - [Rclone SFTP configuration](https://rclone.org/sftp/)
 - [Rclone v1.75.2 SFTP source](https://github.com/rclone/rclone/blob/v1.75.2/backend/sftp/sftp.go)
