@@ -145,6 +145,8 @@ def cli(
 @click.option("--timeout", type=int, default=3600, help="Operation timeout in seconds")
 @click.option("--ssh-key", "-k", help="SSH private key path")
 @click.option("--preserve-mac", is_flag=True, help="Preserve MAC addresses")
+@click.option("--staged", is_flag=True, help="Stage and verify disks for a stopped VM")
+@click.option("--resume", help="Resume a staged clone by operation ID")
 @click.option(
     "--bandwidth-limit", "-b", help='Rate limit per remote disk transfer (e.g., "100M")'
 )
@@ -170,6 +172,8 @@ def clone(
     preserve_mac: bool,
     network_config: str | None,
     bandwidth_limit: str | None,
+    staged: bool,
+    resume: str | None,
 ) -> None:
     """Clone a virtual machine from source to destination host."""
 
@@ -210,6 +214,8 @@ def clone(
                     preserve_mac=preserve_mac,
                     network_config=network_cfg,
                     bandwidth_limit=bandwidth_limit,
+                    staged=staged,
+                    resume=resume,
                     progress_callback=progress_callback
                     if not ctx.obj["quiet"]
                     else None,
@@ -217,6 +223,13 @@ def clone(
 
                 if not ctx.obj["quiet"]:
                     click.echo()  # New line after progress
+
+                if staged or resume is not None:
+                    if dry_run and result.success:
+                        click.echo(f"{SUCCESS_MARKER} Staged clone preflight passed")
+                        return
+                    if not dry_run:
+                        click.echo(f"Clone operation ID: {result.operation_id}")
 
                 if result.success:
                     click.echo(
