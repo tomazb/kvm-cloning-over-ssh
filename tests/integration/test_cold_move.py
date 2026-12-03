@@ -539,3 +539,37 @@ def test_rollback_allows_unrelated_destination_name_collision(hosts, tmp_path):
     assert result.exit_code == 0, result.output
     assert hosts.source.domain == ORIGINAL_XML
     assert hosts.target.domain == other
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "device_xml",
+    [
+        '<serial type="unix"><source mode="connect" path="/run/guest-console.sock"/></serial>',
+        '<parallel type="dev"><source path="/dev/parport0"/></parallel>',
+        '<console type="pty"><log file="/var/log/guest-console.log"/></console>',
+    ],
+)
+def test_preflight_rejects_host_bound_character_devices(hosts, tmp_path, device_xml):
+    root = ET.fromstring(ORIGINAL_XML)
+    devices = root.find("devices")
+    assert devices is not None
+    devices.append(ET.fromstring(device_xml))
+    hosts.source.domain = ET.tostring(root, encoding="unicode")
+    xml = hosts.source.domain
+    journal = tmp_path / "move.json"
+    result = hosts.move("--journal", str(journal))
+    assert result.exit_code == 1
+    assert "require destination configuration" in result.output
+    assert hosts.source.domain == xml and not journal.exists() and not hosts.copies
+
+
+@pytest.mark.integration
+def test_preflight_allows_standard_pty_serial_console(hosts):
+    root = ET.fromstring(ORIGINAL_XML)
+    devices = root.find("devices")
+    assert devices is not None
+    devices.append(ET.fromstring('<serial type="pty"><target port="0"/></serial>'))
+    hosts.source.domain = ET.tostring(root, encoding="unicode")
+    result = hosts.move("--dry-run")
+    assert result.exit_code == 0, result.output

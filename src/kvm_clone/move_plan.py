@@ -455,11 +455,18 @@ def build_plan(
         if root.find(element) is not None:
             raise MoveError(f"The cold move does not support {element}")
 
-    for channel in root.findall("./devices/channel/source"):
-        if channel.get("path"):
-            raise MoveError(
-                "Explicit channel socket paths require destination configuration"
-            )
+    for kind in ("channel", "serial", "parallel", "console"):
+        for device in root.findall(f"./devices/{kind}"):
+            source_elem = device.find("source")
+            log_elem = device.find("log")
+            if (
+                device.get("type") in {"dev", "file", "pipe"}
+                or (source_elem is not None and source_elem.get("path"))
+                or (log_elem is not None and log_elem.get("file"))
+            ):
+                raise MoveError(
+                    f"Host-bound {kind} device paths require destination configuration"
+                )
     directory = target.local_path(storage_dir)
     if not target.test("-d", directory) or not target.test("-w", directory):
         raise MoveError(
