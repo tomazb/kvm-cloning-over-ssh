@@ -226,7 +226,11 @@ async def stage_disk(
     destination = f"{stage}/{disk.filename}"
     flags = ["--sparse", "--checksum", "--partial-dir=.rsync-partial"]
     lock = shlex.join(("flock", "--nonblock", "--", receiver_lock))
-    if (source.host, source.port) == (target.host, target.port):
+    if (source.host, source.port, source.username) == (
+        target.host,
+        target.port,
+        target.username,
+    ):
         rsync = CommandBuilder.build_rsync_command(
             disk.source, destination, additional_options=flags
         )

@@ -326,3 +326,69 @@ def test_staged_clone_removes_receiver_lock_after_publish(
     assert result.exit_code == 0, (result.output, result.exception)
     assert not list(clone_fixture.pool.glob("*.data.lock"))
     assert not (clone_fixture.pool / "guest_clone" / ".kvm-clone.json.tmp").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("target_user", "expect_remote"),
+    [("writer", True), ("reader", False)],
+)
+async def test_stage_disk_uses_remote_receiver_when_ssh_accounts_differ(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    target_user: str,
+    expect_remote: bool,
+) -> None:
+    from kvm_clone.clone_storage import CloneDisk, stage_disk
+    from kvm_clone.transport import SSHConnection
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    ssh_dir = tmp_path / ".ssh"
+    ssh_dir.mkdir()
+    (ssh_dir / "config").write_text(
+        "Host target_alias\n"
+        "    HostName same.example.test\n"
+        "    Port 22\n"
+        f"    User {target_user}\n"
+    )
+    stamp = "2026-01-01 00:00:00 +0000"
+    commands: list[str] = []
+
+    async def execute(command: str) -> tuple[str, str, int]:
+        commands.append(command)
+        if command.startswith("stat "):
+            return f"8180 1024 1 {stamp}\n", "", 0
+        return "", "", 0
+
+    source = SSHConnection("same.example.test", port=22, username="reader")
+    target = SSHConnection("same.example.test", port=22, username=target_user)
+    monkeypatch.setattr(source, "execute_command", execute)
+    disk = CloneDisk("/source/disk.raw", "disk-1-disk.raw", 1024, stamp)
+    transport = SSHTransport()
+    try:
+        await stage_disk(
+            transport,
+            source,
+            target,
+            "target_alias",
+            disk,
+            "/pool/.kvm-clone-op",
+            "/pool/.kvm-clone-op.data.lock",
+            None,
+        )
+    finally:
+        await transport.close_all()
+
+    rsync_cmd = shlex.split(commands[-1])
+    if expect_remote:
+        assert "rsync" == rsync_cmd[0]
+        assert "-e" in rsync_cmd
+        assert any(arg.startswith("--rsync-path=") for arg in rsync_cmd)
+        assert (
+            rsync_cmd[-1]
+            == f"{target_user}@same.example.test:/pool/.kvm-clone-op/disk-1-disk.raw"
+        )
+    else:
+        assert rsync_cmd[0] == "flock"
+        assert "-e" not in rsync_cmd
+        assert not any(arg.startswith("--rsync-path=") for arg in rsync_cmd)
