@@ -398,6 +398,21 @@ def free_bytes(target: Host, directory: str) -> int:
         ) from exc
 
 
+def check_receiver(
+    source: Host, target: Host, transfer_host: str, target_id: str
+) -> None:
+    if source.identity(transfer_host) != target_id:
+        raise MoveError(
+            f"The rsync receiver {transfer_host!r} resolves to a different host"
+        )
+    receiver_uid = source.uid(transfer_host)
+    if receiver_uid != 0 and receiver_uid != target.uid():
+        raise MoveError(
+            f"The rsync receiver {transfer_host!r} cannot write to the private staging directory. "
+            "Use the same destination account for controller SSH and rsync."
+        )
+
+
 def build_plan(
     source: Host,
     target: Host,
@@ -411,10 +426,7 @@ def build_plan(
     source_id, target_id = source.identity(), target.identity()
     if source_id == target_id:
         raise MoveError("Source and destination resolve to the same host")
-    if source.identity(transfer_host) != target_id:
-        raise MoveError(
-            f"The rsync receiver {transfer_host!r} resolves to a different host"
-        )
+    check_receiver(source, target, transfer_host, target_id)
     identifier, original, autostart = source_config(source, name)
     root = read_xml(original)
     if root.findtext("name") != name:

@@ -17,6 +17,7 @@ from .move_plan import (
     MoveFile,
     MovePlan,
     check_conflicts,
+    check_receiver,
     destination_matches,
     image_info,
     network_sources,
@@ -232,8 +233,7 @@ def publish_files(source: Host, target: Host, state: MoveState) -> None:
         if owner != state.operation:
             raise MoveError(f"Staging storage belongs to another operation at {stage}")
 
-        if source.identity(plan.transfer_host) != plan.destination_id:
-            raise MoveError("The rsync receiver now resolves to a different host")
+        check_receiver(source, target, plan.transfer_host, plan.destination_id)
         for item in plan.files:
             destination = f"{stage}/{item.filename}"
             if target.exists(destination):

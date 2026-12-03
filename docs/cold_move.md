@@ -15,13 +15,16 @@ destination guest with autostart disabled.
 - Configure OpenSSH keys and trusted host keys on the controller for both hosts.
   The source also needs a trusted SSH connection to the destination for rsync.
   Use an OpenSSH alias for custom ports, jump hosts, identity files, or IPv6.
-  Use --transfer-host when the source needs a different alias than the controller.
+  Use --transfer-host when the source needs a different alias or data network.
+  The controller starts rsync on the source, which sends the files directly to
+  the destination. The source authenticates using its own OpenSSH configuration.
 - The SSH accounts need access to qemu:///system on both hosts, read access to
   the guest files and write access to /var/tmp on both hosts for move locks. The controller's
   destination account needs write access to the destination storage directory
   and permission to define domains. The source's rsync receiver account needs
-  access to the private staging directory created by the destination account,
-  typically through the same destination account.
+  access to the private staging directory created by the destination account.
+  Preflight verifies that both routes reach the same host and that the receiver
+  uses the destination account or runs as root.
 - Prepare an existing destination image directory on a local filesystem.
   Configure QEMU file ownership and the host's SELinux policy for that pool
   before moving a guest. The move runs restorecon on published files when

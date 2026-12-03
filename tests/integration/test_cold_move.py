@@ -80,6 +80,7 @@ class TwoHosts:
         self.publish_failure = False
         self.define_ack_lost = False
         self.transfer_identity = self.target.machine_id
+        self.receiver_uid = 1000
         self.available = 128 * 1024**2
         self.copies: list[str] = []
         self.runner = CliRunner()
@@ -114,8 +115,14 @@ class TwoHosts:
         if command == "cat":
             assert args == ("cat", "/etc/machine-id")
             return subprocess.CompletedProcess(args, 0, host.machine_id, "")
+        if command == "id":
+            assert args == ("id", "-u")
+            return subprocess.CompletedProcess(args, 0, "1000", "")
         if command == "ssh":
-            assert args[-2:] == ("dst", "cat /etc/machine-id")
+            assert args[-2] in {"dst", "dst-data"}
+            if args[-1] == "id -u":
+                return subprocess.CompletedProcess(args, 0, str(self.receiver_uid), "")
+            assert args[-1] == "cat /etc/machine-id"
             return subprocess.CompletedProcess(args, 0, self.transfer_identity, "")
         if command == "virsh":
             assert args[:3] == ("virsh", "-c", "qemu:///system")
@@ -155,7 +162,7 @@ class TwoHosts:
             assert "-sptS" in args and "--partial-dir=.rsync-partial" in args
             src, target = args[-2:]
             remote, path = target.split(":", 1)
-            assert remote == "dst"
+            assert remote in {"dst", "dst-data"}
             self.copies.append(src)
             if src == self.copy_failure:
                 raise MoveError("injected rsync interruption")
@@ -271,6 +278,8 @@ def test_plan_and_move_preserve_identity_and_uefi(hosts, tmp_path):
             "dst",
             "guest",
             "--dry-run",
+            "--transfer-host",
+            "dst-data",
             "--map-bridge",
             "br-source=br-target",
             "--journal",
@@ -282,6 +291,7 @@ def test_plan_and_move_preserve_identity_and_uefi(hosts, tmp_path):
     assert hosts.source.domain is not None and hosts.target.domain is None
     assert hosts.copies == []
     plan = json.loads(result.stdout)
+    assert plan["transfer_host"] == "dst-data"
     assert plan["interfaces"] == [{"mac": MAC, "source": "br-target", "type": "bridge"}]
     assert [Path(file["destination"]).name for file in plan["files"]] == [
         "vda.raw",
@@ -289,7 +299,7 @@ def test_plan_and_move_preserve_identity_and_uefi(hosts, tmp_path):
         "nvram.fd",
     ]
 
-    result = hosts.move("--journal", str(journal))
+    result = hosts.move("--journal", str(journal), "--transfer-host", "dst-data")
     assert result.exit_code == 0, result.output
     assert json.loads(journal.read_text())["phase"] == "complete"
     assert journal.stat().st_mode & 0o777 == 0o600
@@ -312,6 +322,10 @@ def test_plan_and_move_preserve_identity_and_uefi(hosts, tmp_path):
     )
     assert hosts.source.path(NVRAM).read_bytes() == b"UEFI variables"
     assert list(hosts.source.path("/var/tmp").glob("*")) == []
+    assert any(
+        call[0] == "rsync" and call[-1].startswith("dst-data:")
+        for call in hosts.source.calls
+    )
 
 
 @pytest.mark.integration
@@ -394,7 +408,8 @@ def test_resume_after_destination_define_ack_is_lost(hosts, tmp_path):
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    "problem", ["backing", "space", "existing", "wrong_receiver", "mac"]
+    "problem",
+    ["backing", "space", "existing", "wrong_receiver", "wrong_receiver_user", "mac"],
 )
 def test_preflight_leaves_both_hosts_alone(hosts, tmp_path, problem):
     if problem == "backing":
@@ -414,6 +429,8 @@ def test_preflight_leaves_both_hosts_alone(hosts, tmp_path, problem):
         hosts.target.domain = other_xml.replace(
             "<name>guest</name>", "<name>other</name>"
         )
+    elif problem == "wrong_receiver_user":
+        hosts.receiver_uid = 1001
     else:
         hosts.transfer_identity = "c" * 32
     xml = hosts.source.domain

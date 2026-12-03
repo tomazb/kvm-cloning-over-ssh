@@ -103,16 +103,24 @@ class Host:
     def domain_uuids(self) -> set[str]:
         return set(self.virsh("list", "--all", "--uuid").splitlines())
 
-    def identity(self, through: str | None = None) -> str:
+    def endpoint_output(self, *args: str, through: str | None = None) -> str:
         if through is None:
-            value = self.output("cat", "/etc/machine-id")
-        else:
-            value = self.output(
-                *SSH, "--", ssh_endpoint(through), "cat /etc/machine-id"
-            )
+            return self.output(*args)
+        return self.output(*SSH, "--", ssh_endpoint(through), shlex.join(args))
+
+    def identity(self, through: str | None = None) -> str:
+        value = self.endpoint_output("cat", "/etc/machine-id", through=through)
         if not re.fullmatch(r"[a-f0-9]{32}", value):
             raise MoveError(f"Could not identify Linux host {through or self.endpoint}")
         return value
+
+    def uid(self, through: str | None = None) -> int:
+        value = self.endpoint_output("id", "-u", through=through)
+        if not re.fullmatch(r"[0-9]+", value):
+            raise MoveError(
+                f"Could not determine the SSH account on {through or self.endpoint}"
+            )
+        return int(value)
 
     def test(self, *args: str) -> bool:
         return self.run("test", *args, allowed=(0, 1)).returncode == 0
