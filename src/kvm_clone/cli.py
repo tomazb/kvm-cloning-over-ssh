@@ -447,7 +447,7 @@ def config_init(config_dir: str) -> None:
 
     # Generate config that matches AppConfig schema
     default_config = {
-        "ssh_key_path": "~/.ssh/id_rsa",
+        "ssh_key_path": None,
         "default_timeout": DEFAULT_OPERATION_TIMEOUT,
         "log_level": "INFO",
         "known_hosts_file": None,
