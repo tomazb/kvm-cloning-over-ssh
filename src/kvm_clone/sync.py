@@ -247,7 +247,7 @@ class VMSynchronizer:
                     # Use rsync --dry-run to calculate actual delta
                     try:
                         # Build rsync --dry-run --stats command
-                        rsync_cmd = CommandBuilder.build_rsync_command(
+                        rsync_cmd = self.transport.build_rsync_command(
                             source_path=source_disk.path,
                             dest_path=dest_disk.path,
                             dest_host=dest_host,
@@ -386,7 +386,7 @@ class VMSynchronizer:
         """Create a checkpoint/snapshot before synchronization."""
         try:
             # Validate inputs
-            host = SecurityValidator.validate_hostname(host)
+            host = SecurityValidator.validate_ssh_hostname(host)
             vm_name = SecurityValidator.validate_vm_name(vm_name)
 
             async with self.transport.connect(host) as conn:
@@ -456,8 +456,8 @@ class VMSynchronizer:
         """
         try:
             # Validate inputs
-            source_host = SecurityValidator.validate_hostname(source_host)
-            dest_host = SecurityValidator.validate_hostname(dest_host)
+            source_host = SecurityValidator.validate_ssh_hostname(source_host)
+            dest_host = SecurityValidator.validate_ssh_hostname(dest_host)
 
             # Build secure rsync command with --stats for transfer statistics
             additional_options: list[str] = ["--stats"]
@@ -480,7 +480,7 @@ class VMSynchronizer:
                     stdout, stderr, exit_code = await conn.execute_command(command)
             else:
                 # Remote sync
-                command = CommandBuilder.build_rsync_command(
+                command = self.transport.build_rsync_command(
                     source_path=source_path,
                     dest_path=dest_path,
                     dest_host=dest_host,

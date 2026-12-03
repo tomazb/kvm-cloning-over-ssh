@@ -61,9 +61,7 @@ class KVMCloneClient:
         """Initialize the KVM clone client."""
         self.config = config or self._load_default_config()
         self.timeout = timeout
-        self.ssh_key_path = ssh_key_path or self.config.get(
-            "ssh_key_path", "~/.ssh/id_rsa"
-        )
+        self.ssh_key_path = ssh_key_path or self.config.get("ssh_key_path")
         self.logger = logging.getLogger(__name__)
 
         # Initialize components
@@ -78,7 +76,7 @@ class KVMCloneClient:
     def _load_default_config(self) -> dict[str, Any]:
         """Load default configuration."""
         return {
-            "ssh_key_path": "~/.ssh/id_rsa",
+            "ssh_key_path": None,
             "ssh_port": 22,
             "parallel_transfers": 4,
             "verify_transfers": True,

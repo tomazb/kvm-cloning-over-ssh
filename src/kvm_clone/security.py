@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import re
 import shlex
+from copy import copy
+from ipaddress import IPv6Address
 from pathlib import Path
 from typing import Any
 
@@ -78,6 +80,32 @@ class SecurityValidator:
             )
 
         return hostname
+
+    @staticmethod
+    def validate_ssh_hostname(hostname: str) -> str:
+        """Accept a host alias, DNS name, or IPv6 address for SSH."""
+        if hostname.startswith("[") and hostname.endswith("]"):
+            hostname = hostname[1:-1]
+        if ":" in hostname:
+            try:
+                address = IPv6Address(hostname)
+                if address.scope_id is None or re.fullmatch(
+                    r"[a-zA-Z0-9._-]+", address.scope_id
+                ):
+                    return hostname
+            except ValueError:
+                pass
+        elif re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,252}", hostname):
+            return hostname
+        raise ValidationError("Invalid SSH hostname")
+
+    @staticmethod
+    def validate_ssh_username(username: str | None) -> str | None:
+        if username is not None and not re.fullmatch(
+            r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", username
+        ):
+            raise ValidationError("Invalid SSH username")
+        return username
 
     @staticmethod
     def validate_snapshot_name(name: str) -> str:
@@ -194,6 +222,9 @@ class CommandBuilder:
         dest_host: str | None = None,
         bandwidth_limit: str | None = None,
         additional_options: list[str] | None = None,
+        *,
+        dest_port: int = 22,
+        dest_user: str | None = None,
     ) -> str:
         """
         Build a safe rsync command.
@@ -204,6 +235,8 @@ class CommandBuilder:
             dest_host: Destination host (for remote sync)
             bandwidth_limit: Bandwidth limit (e.g., "100M")
             additional_options: Additional rsync options
+            dest_port: SSH port for the remote receiver
+            dest_user: SSH user for the remote receiver
 
         Returns:
             str: Safe rsync command
@@ -223,17 +256,34 @@ class CommandBuilder:
                     raise ValidationError(f"Invalid rsync option: {option}")
                 cmd_parts.append(option)
 
-        # Add source and destination
-        cmd_parts.append(shlex.quote(source_path))
-
+        dest_target = dest_path
         if dest_host:
-            dest_target = f"{shlex.quote(dest_host)}:{shlex.quote(dest_path)}"
-        else:
-            dest_target = shlex.quote(dest_path)
+            host = SecurityValidator.validate_ssh_hostname(dest_host)
+            user = SecurityValidator.validate_ssh_username(dest_user)
+            if not 1 <= dest_port <= 65535:
+                raise ValidationError("SSH port must be between 1 and 65535")
+            shell = shlex.join(
+                [
+                    "ssh",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "StrictHostKeyChecking=yes",
+                    "-o",
+                    "ForwardAgent=no",
+                    "-o",
+                    f"HostName={host}",
+                    "-p",
+                    str(dest_port),
+                ]
+            )
+            address = f"[{host}]" if ":" in host else host
+            prefix = f"{user}@" if user else ""
+            dest_target = f"{prefix}{address}:{dest_path}"
+            cmd_parts.extend(["-s", "-e", shell])
 
-        cmd_parts.append(dest_target)
-
-        return " ".join(cmd_parts)
+        cmd_parts.extend(["--", source_path, dest_target])
+        return shlex.join(cmd_parts)
 
     @staticmethod
     def build_virsh_command(action: str, vm_name: str, *args: Any) -> str:
@@ -300,6 +350,7 @@ class KnownHostsPolicy(paramiko.MissingHostKeyPolicy):
             Path.home() / ".ssh" / "known_hosts"
         )
         self._trusted_hosts: set = trusted_hosts or set()
+        self._trusted_endpoint: str | None = None
         self._host_keys = paramiko.HostKeys()
 
         # Load known hosts file if it exists
@@ -310,6 +361,15 @@ class KnownHostsPolicy(paramiko.MissingHostKeyPolicy):
             except OSError:
                 # File exists but couldn't be read - continue with empty keys
                 pass
+
+    def for_endpoint(self, alias: str, host: str, port: int) -> KnownHostsPolicy:
+        """Scope alias-based trust to one resolved Paramiko connection."""
+        alias_key = alias if port == 22 else f"[{alias}]:{port}"
+        if alias not in self._trusted_hosts and alias_key not in self._trusted_hosts:
+            return self
+        policy = copy(self)
+        policy._trusted_endpoint = host if port == 22 else f"[{host}]:{port}"
+        return policy
 
     def missing_host_key(
         self, client: paramiko.SSHClient, hostname: str, key: paramiko.PKey
@@ -341,6 +401,9 @@ class KnownHostsPolicy(paramiko.MissingHostKeyPolicy):
                     f"Host key mismatch for {hostname}! "
                     f"This could indicate a man-in-the-middle attack."
                 )
+
+        if hostname == self._trusted_endpoint:
+            return
 
         # Host not found - reject by default
         raise paramiko.SSHException(
