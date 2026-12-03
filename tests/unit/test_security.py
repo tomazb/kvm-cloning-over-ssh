@@ -28,6 +28,10 @@ class TestSecurityValidatorVMName:
             "vm_with_underscores",
             "vm-with-hyphens",
             "MixedCase123",
+            "vm.name",
+            "rhel9.6-template",
+            "rhel10.0-GA",
+            "win10-AD-int.all-it",
         ]
         for name in valid_names:
             result = SecurityValidator.validate_vm_name(name)
@@ -90,10 +94,16 @@ class TestSecurityValidatorVMName:
         with pytest.raises(ValidationError):
             SecurityValidator.validate_vm_name("vm/path")
 
-    def test_vm_name_with_dots_rejected(self):
-        """Test VM name with dots is rejected."""
+    @pytest.mark.parametrize(
+        "invalid_name",
+        [".", "..", ".hidden", "vm.", "vm..name", "-leading"],
+    )
+    def test_vm_name_with_unsafe_dots_or_leading_hyphen_rejected(
+        self, invalid_name: str
+    ):
+        """Test VM names with traversal, leading/trailing dots, or leading hyphens are rejected."""
         with pytest.raises(ValidationError):
-            SecurityValidator.validate_vm_name("vm.name")
+            SecurityValidator.validate_vm_name(invalid_name)
 
 
 class TestSecurityValidatorHostname:

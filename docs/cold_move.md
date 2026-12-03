@@ -8,10 +8,12 @@ destination guest with autostart disabled.
 ## Prepare the hosts
 
 - Use two Linux hosts with libvirt's system QEMU connection and compatible
-  machine types and CPUs. Check that the destination has a matching emulator
-  path if the guest explicitly names an emulator. RHEL 9 controllers need an
-  interpreter that meets the project's Python requirement, such as Python 3.11
-  on RHEL 9.2 or later.
+  machine types and CPUs. If the guest names an emulator symlink on the source
+  that is absent on the destination, preflight resolves the symlink target on the
+  source and tries that canonical binary path on the destination, or use
+  `--emulator` (an explicit path or `auto`) and `--machine-type` within the
+  same chipset family. RHEL 9 controllers need an interpreter that meets the
+  project's Python requirement, such as Python 3.11 on RHEL 9.2 or later.
 - Configure OpenSSH keys and trusted host keys on the controller for both hosts.
   The source also needs a trusted SSH connection to the destination for rsync.
   Use an OpenSSH alias for custom ports, jump hosts, identity files, or IPv6.
@@ -31,16 +33,20 @@ destination guest with autostart disabled.
   SELinux is enabled. Both hosts need rsync, qemu-img, virsh and standard GNU
   file utilities.
 - Shut down the guest cleanly and drain any external HA or automation that
-  could redefine or restart it. Detach installation media and review the
-  destination bridge or libvirt network, VLAN, and DHCP reservations.
+  could redefine or restart it. Detach installation media (or pass
+  `--eject-cdrom` to clear attached CD-ROM `<source>` elements at the
+  destination) and review the destination bridge or libvirt network, VLAN, and
+  DHCP reservations.
 
-The first version supports standalone raw and qcow2 files and UEFI guests with
-a read-only loader that matches on both hosts and an existing file-based NVRAM.
+The cold move supports standalone raw and qcow2 files, UEFI guests with a
+read-only loader that matches on both hosts and an existing file-based NVRAM,
+and domain names containing single interior dots (for example `rhel9.6-template`).
 It rejects active or transient guests, managed-save state, snapshot and
 checkpoint metadata, backing chains, external data files, unsupported disk
 types, vTPM, and host-bound devices such as passthrough. Host-passthrough CPU
-mode, QEMU command overrides and host CPU pinning require a portable guest
-configuration before the move.
+mode is rejected by default unless `--allow-host-passthrough` is passed on
+compatible hosts; QEMU command overrides and host CPU pinning require a portable
+guest configuration before the move.
 
 ## Review and execute
 
@@ -53,8 +59,14 @@ unchanged.
       --map-bridge br-prod=br-apps \
       --transfer-host target-from-source
 
-Use --map-network SOURCE=DEST for libvirt networks. The dry run checks that a
-mapped network is active and that any referenced portgroup exists.
+Use `--map-network SOURCE=DEST` for libvirt networks. The dry run checks that a
+mapped network is active and that any referenced portgroup exists. Pass
+`--allow-host-passthrough` to move `host-passthrough` guests between compatible
+hosts, `--eject-cdrom` to detach CD-ROM media on the destination,
+`--machine-type` to switch to a supported machine version in the same chipset
+family (for example `pc-q35-rhel9.8.0` to `pc-q35-rhel9.6.0`), and
+`--emulator` (`PATH` or `auto`) when the destination uses a different QEMU binary
+path.
 
 Run the same move without --dry-run after verifying the plan. The tool writes
 a private JSON journal on the controller and prints its path. It then

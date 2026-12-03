@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+from xml.etree import ElementTree as ET
 
 import click
 import yaml
@@ -54,6 +55,20 @@ def emit(ctx: click.Context, data: dict[str, Any], message: str) -> None:
         click.echo(message)
 
 
+def _attached_cdroms(root: ET.Element) -> list[str]:
+    targets = []
+    for disk in root.findall("./devices/disk"):
+        if disk.get("device") != "cdrom":
+            continue
+        source = disk.find("source")
+        if source is not None and (len(source) or source.attrib):
+            target = disk.find("target")
+            targets.append(
+                target.get("dev") or "cdrom" if target is not None else "cdrom"
+            )
+    return targets
+
+
 def show_plan(ctx: click.Context, plan: MovePlan) -> None:
     files = [
         {
@@ -66,8 +81,10 @@ def show_plan(ctx: click.Context, plan: MovePlan) -> None:
         }
         for item in plan.files
     ]
+    source_root = read_xml(plan.source_xml)
+    target_root = read_xml(plan.target_xml)
     nics = []
-    for interface in read_xml(plan.target_xml).findall("./devices/interface"):
+    for interface in target_root.findall("./devices/interface"):
         source = interface.find("source")
         mac = interface.find("mac")
         kind = interface.get("type", "")
@@ -79,10 +96,38 @@ def show_plan(ctx: click.Context, plan: MovePlan) -> None:
                     "mac": mac.get("address") if mac is not None else None,
                 }
             )
+    source_os = source_root.find("./os/type")
+    target_os = target_root.find("./os/type")
+    source_machine = source_os.get("machine") if source_os is not None else None
+    target_machine = target_os.get("machine") if target_os is not None else None
+    source_emulator = (source_root.findtext("./devices/emulator") or "").strip() or None
+    target_emulator = (target_root.findtext("./devices/emulator") or "").strip() or None
+    cpu = target_root.find("cpu")
+    cpu_mode = cpu.get("mode", "custom") if cpu is not None else None
+    remaining_cdroms = set(_attached_cdroms(target_root))
+    ejected_cdroms = [
+        dev for dev in _attached_cdroms(source_root) if dev not in remaining_cdroms
+    ]
     estimated = sum(max(4096, item.allocated) for item in plan.files)
     lines = [
         f"Plan for {plan.name} ({plan.uuid}) from {plan.source} to {plan.destination}",
         f"Estimated allocated bytes {estimated} of {plan.available} available",
+        *(
+            [f"Machine type: {source_machine} -> {target_machine}"]
+            if target_machine and source_machine and target_machine != source_machine
+            else []
+        ),
+        *(
+            [f"Emulator: {source_emulator or '<default>'} -> {target_emulator}"]
+            if target_emulator and target_emulator != source_emulator
+            else []
+        ),
+        *(
+            ["CPU mode: host-passthrough (compatibility check skipped)"]
+            if cpu_mode == "host-passthrough"
+            else []
+        ),
+        *([f"Ejected CD-ROMs: {', '.join(ejected_cdroms)}"] if ejected_cdroms else []),
         *(f"  {item['source']} -> {item['destination']}" for item in files),
         *(f"  {nic['type']} {nic['source']} ({nic['mac']})" for nic in nics),
         "The move keeps the source files and defines the destination shut off.",
@@ -95,6 +140,10 @@ def show_plan(ctx: click.Context, plan: MovePlan) -> None:
             "source": plan.source,
             "destination": plan.destination,
             "transfer_host": plan.transfer_host,
+            "machine_type": target_machine,
+            "emulator": target_emulator,
+            "cpu_mode": cpu_mode,
+            "ejected_cdroms": ejected_cdroms,
             "available_bytes": plan.available,
             "estimated_bytes": estimated,
             "files": files,
@@ -123,6 +172,24 @@ def show_plan(ctx: click.Context, plan: MovePlan) -> None:
 )
 @click.option(
     "--map-bridge", multiple=True, metavar="SOURCE=DEST", help="Map a Linux bridge."
+)
+@click.option(
+    "--allow-host-passthrough",
+    is_flag=True,
+    help="Allow moving guests with host-passthrough CPU configuration.",
+)
+@click.option(
+    "--eject-cdrom",
+    is_flag=True,
+    help="Detach attached CD-ROM media in the destination definition.",
+)
+@click.option(
+    "--machine-type",
+    help="Override the destination QEMU machine type within the same chipset family.",
+)
+@click.option(
+    "--emulator",
+    help="Override the destination emulator binary path, or pass 'auto'.",
 )
 @click.option(
     "--timeout",
@@ -154,6 +221,10 @@ def move(
     transfer_host: str | None,
     map_network: tuple[str, ...],
     map_bridge: tuple[str, ...],
+    allow_host_passthrough: bool,
+    eject_cdrom: bool,
+    machine_type: str | None,
+    emulator: str | None,
     timeout: int,
     transfer_timeout: int,
     journal: str | None,
@@ -168,6 +239,10 @@ def move(
             ssh_endpoint(transfer_host or destination),
             read_mappings(map_network, map_bridge),
             transfer_timeout,
+            allow_host_passthrough=allow_host_passthrough,
+            eject_cdrom=eject_cdrom,
+            machine_type=machine_type,
+            emulator=emulator,
         )
         if dry_run:
             show_plan(ctx, plan)

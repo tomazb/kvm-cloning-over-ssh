@@ -49,6 +49,10 @@ class FixtureHost:
     managed_save: str = "no"
     snapshots: str = ""
     checkpoints: str = ""
+    capabilities_xml: str = "<domainCapabilities/>"
+    rejected_emulators: set[str] = field(default_factory=set)
+    rejected_machines: set[str] = field(default_factory=set)
+    cpu_compare_error: str | None = None
     calls: list[tuple[str, ...]] = field(default_factory=list)
 
     def path(self, remote_path: str) -> Path:
@@ -223,7 +227,18 @@ class TwoHosts:
             return "Domain defined"
         if action == "domcapabilities":
             assert "--machine" in args
-            return "<domainCapabilities/>"
+            machine = args[args.index("--machine") + 1]
+            if machine in host.rejected_machines:
+                raise MoveError(f"unsupported machine {machine}")
+            if "--emulatorbin" in args:
+                emulator = args[args.index("--emulatorbin") + 1]
+                if emulator in host.rejected_emulators:
+                    raise MoveError(f"missing emulator {emulator}")
+            return host.capabilities_xml
+        if action == "hypervisor-cpu-compare":
+            if host.cpu_compare_error:
+                raise MoveError(host.cpu_compare_error)
+            return "CPU matches host capabilities"
         assert host.domain is not None
         if action == "dominfo":
             name, uid = domain_identifiers(host.domain)
@@ -583,3 +598,263 @@ def test_preflight_allows_standard_pty_serial_console(hosts):
     hosts.source.domain = ET.tostring(root, encoding="unicode")
     result = hosts.move("--dry-run")
     assert result.exit_code == 0, result.output
+
+
+@pytest.mark.integration
+def test_move_accepts_dotted_vm_name(hosts, tmp_path):
+    dotted_name = "rhel9.6-template"
+    root = ET.fromstring(ORIGINAL_XML)
+    name_elem = root.find("name")
+    assert name_elem is not None
+    name_elem.text = dotted_name
+    hosts.source.domain = ET.tostring(root, encoding="unicode")
+
+    dry = hosts.runner.invoke(
+        cli,
+        [
+            "move",
+            "src",
+            "dst",
+            dotted_name,
+            "--dry-run",
+            "--map-bridge",
+            "br-source=br-target",
+        ],
+    )
+    assert dry.exit_code == 0, dry.output
+
+    journal = tmp_path / "dotted.json"
+    result = hosts.runner.invoke(
+        cli,
+        [
+            "move",
+            "src",
+            "dst",
+            dotted_name,
+            "--map-bridge",
+            "br-source=br-target",
+            "--journal",
+            str(journal),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert hosts.source.domain is None
+    assert domain_identifiers(hosts.target.domain) == (dotted_name, GUEST_ID)
+
+
+@pytest.mark.integration
+def test_host_passthrough_requires_opt_in_and_target_support(hosts, tmp_path):
+    root = ET.fromstring(ORIGINAL_XML)
+    ET.SubElement(root, "cpu", mode="host-passthrough", migratable="on")
+    hosts.source.domain = ET.tostring(root, encoding="unicode")
+    hosts.target.capabilities_xml = (
+        "<domainCapabilities><cpu>"
+        '<mode name="host-passthrough" supported="yes"/>'
+        "</cpu></domainCapabilities>"
+    )
+
+    journal = tmp_path / "passthrough.json"
+    rejected = hosts.move("--journal", str(journal))
+    assert rejected.exit_code == 1
+    assert "--allow-host-passthrough" in rejected.output
+    assert not journal.exists()
+
+    dry = hosts.move("--dry-run", "--allow-host-passthrough")
+    assert dry.exit_code == 0, dry.output
+    assert "CPU mode: host-passthrough" in dry.output
+
+    hosts.target.capabilities_xml = (
+        "<domainCapabilities><cpu>"
+        '<mode name="host-passthrough" supported="no"/>'
+        "</cpu></domainCapabilities>"
+    )
+    unsupported = hosts.move("--dry-run", "--allow-host-passthrough")
+    assert unsupported.exit_code == 1
+    assert "does not support host-passthrough" in unsupported.output
+
+    hosts.target.capabilities_xml = (
+        "<domainCapabilities><cpu>"
+        '<mode name="host-passthrough" supported="yes"/>'
+        "</cpu></domainCapabilities>"
+    )
+    moved = hosts.move("--journal", str(journal), "--allow-host-passthrough")
+    assert moved.exit_code == 0, moved.output
+    dest_cpu = ET.fromstring(hosts.target.domain).find("cpu")
+    assert dest_cpu is not None and dest_cpu.get("mode") == "host-passthrough"
+
+
+@pytest.mark.integration
+def test_eject_cdrom_clears_missing_media_and_rollback_restores_source(hosts, tmp_path):
+    root = ET.fromstring(ORIGINAL_XML)
+    devices = root.find("devices")
+    assert devices is not None
+    cdrom = ET.SubElement(devices, "disk", type="file", device="cdrom")
+    ET.SubElement(cdrom, "driver", name="qemu", type="raw")
+    ET.SubElement(cdrom, "source", file="/var/lib/libvirt/ISOs/missing.iso")
+    ET.SubElement(cdrom, "target", dev="sda", bus="sata")
+    ET.SubElement(cdrom, "readonly")
+    source_xml = ET.tostring(root, encoding="unicode")
+    hosts.source.domain = source_xml
+
+    journal = tmp_path / "cdrom.json"
+    rejected = hosts.move("--journal", str(journal))
+    assert rejected.exit_code == 1
+    assert "pass --eject-cdrom" in rejected.output
+    assert not journal.exists()
+
+    dry = hosts.runner.invoke(
+        cli,
+        [
+            "--output",
+            "json",
+            "move",
+            "src",
+            "dst",
+            "guest",
+            "--map-bridge",
+            "br-source=br-target",
+            "--dry-run",
+            "--eject-cdrom",
+        ],
+    )
+    assert dry.exit_code == 0, dry.output
+    assert json.loads(dry.stdout)["ejected_cdroms"] == ["sda"]
+
+    # Test rollback restores the original attached CD-ROM XML on source.
+    hosts.copy_failure = SOURCE_DISKS[1]
+    failed = hosts.move("--journal", str(journal), "--eject-cdrom")
+    assert failed.exit_code == 1
+    rolled_back = hosts.recover(journal, "--rollback")
+    assert rolled_back.exit_code == 0, rolled_back.output
+    assert hosts.source.domain == source_xml
+
+    hosts.copy_failure = None
+    final_journal = tmp_path / "cdrom-complete.json"
+    moved = hosts.move("--journal", str(final_journal), "--eject-cdrom")
+    assert moved.exit_code == 0, moved.output
+    dest_disks = ET.fromstring(hosts.target.domain).findall("./devices/disk")
+    dest_cdrom = next(d for d in dest_disks if d.get("device") == "cdrom")
+    assert dest_cdrom.find("source") is None
+
+
+@pytest.mark.integration
+def test_emulator_symlink_canonicalization_and_explicit_overrides(hosts, tmp_path):
+    symlink_path = "/usr/bin/qemu-system-x86_64"
+    canonical_path = "/usr/libexec/qemu-kvm"
+    root = ET.fromstring(ORIGINAL_XML)
+    devices = root.find("devices")
+    assert devices is not None
+    emulator_elem = ET.Element("emulator")
+    emulator_elem.text = symlink_path
+    devices.insert(0, emulator_elem)
+    hosts.source.domain = ET.tostring(root, encoding="unicode")
+
+    hosts.source.create_file(canonical_path, b"qemu")
+    bin_dir = hosts.source.path("/usr/bin")
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    (bin_dir / "qemu-system-x86_64").symlink_to("../libexec/qemu-kvm")
+    hosts.target.rejected_emulators = {symlink_path}
+
+    auto_resolved_journal = tmp_path / "emu-canonical.json"
+    moved = hosts.move("--journal", str(auto_resolved_journal))
+    assert moved.exit_code == 0, moved.output
+    assert (
+        ET.fromstring(hosts.target.domain).findtext("./devices/emulator")
+        == canonical_path
+    )
+
+    # Re-stage source for explicit --emulator and --emulator auto checks.
+    hosts.source.domain = ET.tostring(root, encoding="unicode")
+    hosts.target.domain = None
+    hosts.target.path(f"{POOL}/guest-{GUEST_ID}").rename(
+        hosts.target.path(f"{POOL}/old-1")
+    )
+
+    explicit = hosts.move("--dry-run", "--emulator", "/custom/qemu-kvm")
+    assert explicit.exit_code == 0, explicit.output
+    assert any(
+        call[:4] == ("virsh", "-c", "qemu:///system", "domcapabilities")
+        and "--emulatorbin" in call
+        and call[call.index("--emulatorbin") + 1] == "/custom/qemu-kvm"
+        for call in hosts.target.calls
+    )
+
+    hosts.target.capabilities_xml = "<domainCapabilities><path>/usr/libexec/target-qemu-kvm</path></domainCapabilities>"
+    hosts.target.calls.clear()
+    auto_flag = hosts.move(
+        "--journal", str(tmp_path / "emu-auto.json"), "--emulator", "auto"
+    )
+    assert auto_flag.exit_code == 0, auto_flag.output
+    assert (
+        ET.fromstring(hosts.target.domain).findtext("./devices/emulator")
+        == "/usr/libexec/target-qemu-kvm"
+    )
+    assert any(
+        call[:4] == ("virsh", "-c", "qemu:///system", "domcapabilities")
+        and "--emulatorbin" not in call
+        for call in hosts.target.calls
+    )
+
+
+@pytest.mark.integration
+def test_machine_type_override_same_family_and_rejections(hosts, tmp_path):
+    root = ET.fromstring(ORIGINAL_XML)
+    os_type = root.find("./os/type")
+    assert os_type is not None
+    os_type.set("machine", "pc-q35-rhel9.8.0")
+    ET.SubElement(root, "cpu", mode="host-model")
+    hosts.source.domain = ET.tostring(root, encoding="unicode")
+    hosts.source.capabilities_xml = (
+        "<domainCapabilities><cpu>"
+        '<mode name="host-model" supported="yes">'
+        '<model fallback="allow">EPYC-Genoa</model>'
+        "<vendor>AMD</vendor>"
+        "</mode></cpu></domainCapabilities>"
+    )
+    hosts.target.rejected_machines = {"pc-q35-rhel9.8.0"}
+
+    journal = tmp_path / "machine-override.json"
+    invalid = hosts.move("--dry-run", "--machine-type", "bad machine!")
+    assert invalid.exit_code == 1
+    assert "Invalid machine type" in invalid.output
+
+    moved = hosts.move("--journal", str(journal), "--machine-type", "pc-q35-rhel9.6.0")
+    assert moved.exit_code == 0, moved.output
+    dest_os_type = ET.fromstring(hosts.target.domain).find("./os/type")
+    assert (
+        dest_os_type is not None and dest_os_type.get("machine") == "pc-q35-rhel9.6.0"
+    )
+
+    assert any(
+        call[:4] == ("virsh", "-c", "qemu:///system", "domcapabilities")
+        and call[call.index("--machine") + 1] == "pc-q35-rhel9.8.0"
+        for call in hosts.source.calls
+    )
+    assert any(
+        call[:4] == ("virsh", "-c", "qemu:///system", "domcapabilities")
+        and call[call.index("--machine") + 1] == "pc-q35-rhel9.6.0"
+        for call in hosts.target.calls
+    )
+    assert any(
+        call[:4] == ("virsh", "-c", "qemu:///system", "hypervisor-cpu-compare")
+        and call[call.index("--machine") + 1] == "pc-q35-rhel9.6.0"
+        for call in hosts.target.calls
+    )
+
+    # Cross-chipset switching must be rejected without modifying either host.
+    i440fx_root = ET.fromstring(ORIGINAL_XML)
+    i440fx_os = i440fx_root.find("./os/type")
+    assert i440fx_os is not None
+    i440fx_os.set("machine", "pc-i440fx-rhel7.6.0")
+    hosts.source.domain = ET.tostring(i440fx_root, encoding="unicode")
+    hosts.target.domain = None
+    hosts.target.path(f"{POOL}/guest-{GUEST_ID}").rename(
+        hosts.target.path(f"{POOL}/old-machine")
+    )
+    cross_journal = tmp_path / "cross.json"
+    cross = hosts.move(
+        "--journal", str(cross_journal), "--machine-type", "pc-q35-rhel10.0.0"
+    )
+    assert cross.exit_code == 1
+    assert "chipset family" in cross.output
+    assert not cross_journal.exists()

@@ -149,6 +149,11 @@ def cli(
 @click.option("--staged", is_flag=True, help="Stage and verify disks for a stopped VM")
 @click.option("--resume", help="Resume a staged clone by operation ID")
 @click.option(
+    "--eject-cdrom",
+    is_flag=True,
+    help="Detach CD-ROM media in the cloned VM definition",
+)
+@click.option(
     "--bandwidth-limit", "-b", help='Rate limit per remote disk transfer (e.g., "100M")'
 )
 @click.option(
@@ -175,6 +180,7 @@ def clone(
     bandwidth_limit: str | None,
     staged: bool,
     resume: str | None,
+    eject_cdrom: bool,
 ) -> None:
     """Clone a virtual machine from source to destination host."""
 
@@ -217,6 +223,7 @@ def clone(
                     bandwidth_limit=bandwidth_limit,
                     staged=staged,
                     resume=resume,
+                    eject_cdrom=eject_cdrom,
                     progress_callback=progress_callback
                     if not ctx.obj["quiet"]
                     else None,

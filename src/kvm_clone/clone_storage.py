@@ -15,6 +15,7 @@ from .constants import DEFAULT_DISK_POOL_PATH
 from .exceptions import TransferError, ValidationError
 from .libvirt_wrapper import LibvirtWrapper
 from .models import CloneOptions, VMState
+from .move_plan import eject_cdrom_media
 from .security import CommandBuilder, SecurityValidator
 from .transport import SSHConnection, SSHTransport
 
@@ -98,7 +99,11 @@ async def verify_source(source: SSHConnection, disk: CloneDisk) -> None:
 
 
 async def plan_disks(
-    source: SSHConnection, xml: ET.Element, final: str
+    source: SSHConnection,
+    xml: ET.Element,
+    final: str,
+    *,
+    eject_cdrom: bool = False,
 ) -> list[CloneDisk]:
     if (
         xml.find("./os/nvram") is not None
@@ -110,6 +115,9 @@ async def plan_disks(
 
     disks: list[CloneDisk] = []
     for element in xml.findall("./devices/disk"):
+        if eject_cdrom and element.get("device") == "cdrom":
+            eject_cdrom_media(element)
+            continue
         src = element.find("source")
         if src is None and element.get("device") in {"cdrom", "floppy"}:
             continue
@@ -311,7 +319,7 @@ async def clone_staged(
         if uuid is None:
             uuid = ET.SubElement(xml, "uuid")
         uuid.text = operation
-        disks = await plan_disks(source, xml, final)
+        disks = await plan_disks(source, xml, final, eject_cdrom=options.eject_cdrom)
         definition = ET.tostring(xml, encoding="unicode")
         plan: dict[str, object] = {
             "version": 1,
@@ -321,6 +329,8 @@ async def clone_staged(
             "preserve_mac": options.preserve_mac,
             "disks": [asdict(disk) for disk in disks],
         }
+        if options.eject_cdrom:
+            plan["eject_cdrom"] = True
 
         lock_path = f"{pool}/.kvm-clone-{new_name}.lock"
         receiver_lock = f"{pool}/.kvm-clone-{operation}.data.lock"

@@ -101,6 +101,7 @@ class KVMCloneClient:
         bandwidth_limit: str | None = None,
         staged: bool = False,
         resume: str | None = None,
+        eject_cdrom: bool = False,
         progress_callback: Callable[[ProgressInfo], None] | None = None,
     ) -> CloneResult:
         """
@@ -121,6 +122,7 @@ class KVMCloneClient:
             bandwidth_limit: Rate limit per remote rsync transfer
             staged: Stage and verify files before defining the clone
             resume: Operation ID of a staged clone to resume
+            eject_cdrom: Detach CD-ROM media in the cloned VM definition
             progress_callback: Callback for progress updates
 
         Returns:
@@ -142,6 +144,7 @@ class KVMCloneClient:
             ),
             staged=staged,
             resume=resume,
+            eject_cdrom=eject_cdrom,
         )
 
         result = await self.cloner.clone(

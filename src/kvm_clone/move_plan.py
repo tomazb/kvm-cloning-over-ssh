@@ -193,34 +193,160 @@ def network_sources(
         )
 
 
-def check_hypervisor(source: Host, target: Host, root: ET.Element) -> None:
+def _machine_family(machine: str) -> str | None:
+    if machine == "q35" or machine.startswith("pc-q35-"):
+        return "q35"
+    if (
+        machine == "pc"
+        or machine.startswith("pc-i440fx-")
+        or re.fullmatch(r"pc-\d+(?:\.\d+)*", machine)
+    ):
+        return "i440fx"
+    return None
+
+
+def eject_cdrom_media(disk: ET.Element) -> bool:
+    """Clear attached media from a CD-ROM disk element in place."""
+    if disk.get("device") != "cdrom":
+        return False
+    had_media = False
+    for tag in ("source", "backingStore", "auth", "encryption"):
+        for child in list(disk.findall(tag)):
+            if tag != "source" or len(child) or child.attrib:
+                had_media = True
+            disk.remove(child)
+    if had_media and disk.get("type") != "file":
+        disk.set("type", "file")
+    return had_media
+
+
+def _set_emulator(root: ET.Element, path: str) -> None:
+    devices = root.find("devices")
+    if devices is None:
+        devices = ET.SubElement(root, "devices")
+    emulator = devices.find("emulator")
+    if emulator is None:
+        emulator = ET.Element("emulator")
+        devices.insert(0, emulator)
+    emulator.text = path
+
+
+def check_hypervisor(
+    source: Host,
+    target: Host,
+    root: ET.Element,
+    *,
+    allow_host_passthrough: bool = False,
+    machine_type: str | None = None,
+    emulator: str | None = None,
+) -> None:
     os_type = root.find("./os/type")
     if os_type is None or os_type.text != "hvm" or root.get("type") != "kvm":
         raise MoveError("Only persistent KVM HVM guests are supported")
     arch = os_type.get("arch")
-    machine = os_type.get("machine")
-    if not arch or not machine:
+    source_machine = os_type.get("machine")
+    if not arch or not source_machine:
         raise MoveError("The domain XML must specify architecture and machine type")
-    args = ("--arch", arch, "--machine", machine, "--virttype", "kvm")
-    emulator = root.findtext("./devices/emulator")
-    target.virsh(
-        "domcapabilities", *args, *(("--emulatorbin", emulator) if emulator else ())
+    if machine_type is not None:
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}", machine_type):
+            raise MoveError(f"Invalid machine type: {machine_type!r}")
+        source_family = _machine_family(source_machine)
+        target_family = _machine_family(machine_type)
+        if (
+            source_family is not None
+            and target_family is not None
+            and source_family != target_family
+        ):
+            raise MoveError(
+                f"Cannot switch machine chipset family from {source_machine!r} to "
+                f"{machine_type!r}; convert guest controllers and PCI addresses before moving"
+            )
+        target_machine = machine_type
+        os_type.set("machine", target_machine)
+    else:
+        target_machine = source_machine
+
+    source_args = ("--arch", arch, "--machine", source_machine, "--virttype", "kvm")
+    target_args = ("--arch", arch, "--machine", target_machine, "--virttype", "kvm")
+    raw_emulator = root.findtext("./devices/emulator")
+    source_emulator = (
+        raw_emulator.strip() if raw_emulator and raw_emulator.strip() else None
     )
+
+    target_emulator: str | None
+    if emulator == "auto":
+        target_caps = read_xml(target.virsh("domcapabilities", *target_args))
+        resolved = (target_caps.findtext("./path") or "").strip()
+        if not resolved:
+            raise MoveError(
+                f"{target.endpoint}: destination libvirt did not report a default KVM emulator path"
+            )
+        target_emulator = absolute_path(resolved)
+        _set_emulator(root, target_emulator)
+    elif emulator is not None:
+        target_emulator = absolute_path(emulator)
+        target_caps = read_xml(
+            target.virsh(
+                "domcapabilities", *target_args, "--emulatorbin", target_emulator
+            )
+        )
+        _set_emulator(root, target_emulator)
+    else:
+        try:
+            target_caps = read_xml(
+                target.virsh(
+                    "domcapabilities",
+                    *target_args,
+                    *(("--emulatorbin", source_emulator) if source_emulator else ()),
+                )
+            )
+            target_emulator = source_emulator
+        except MoveError as exc:
+            if source_emulator is not None and source.test("-L", source_emulator):
+                try:
+                    canonical = absolute_path(
+                        source.output("realpath", "-e", "--", source_emulator)
+                    )
+                except MoveError:
+                    raise exc from None
+                if canonical == source_emulator:
+                    raise
+                target_caps = read_xml(
+                    target.virsh(
+                        "domcapabilities", *target_args, "--emulatorbin", canonical
+                    )
+                )
+                target_emulator = canonical
+                _set_emulator(root, target_emulator)
+            else:
+                raise
 
     cpu = root.find("cpu")
     if cpu is None:
         return
     mode = cpu.get("mode", "custom")
     if mode == "host-passthrough":
-        raise MoveError(
-            "Host-passthrough CPUs require an explicit portable CPU configuration"
-        )
+        if not allow_host_passthrough:
+            raise MoveError(
+                "Host-passthrough CPUs require an explicit portable CPU configuration "
+                "(or pass --allow-host-passthrough)"
+            )
+        cpu_caps = target_caps.find("./cpu")
+        if (
+            cpu_caps is not None
+            and cpu_caps.find("./mode[@name='host-passthrough'][@supported='yes']")
+            is None
+        ):
+            raise MoveError(
+                f"{target.endpoint}: destination does not support host-passthrough CPU mode"
+            )
+        return
     if mode == "host-model":
         caps = read_xml(
             source.virsh(
                 "domcapabilities",
-                *args,
-                *(("--emulatorbin", emulator) if emulator else ()),
+                *source_args,
+                *(("--emulatorbin", source_emulator) if source_emulator else ()),
             )
         )
         host_model = caps.find("./cpu/mode[@name='host-model'][@supported='yes']")
@@ -247,8 +373,8 @@ def check_hypervisor(source: Host, target: Host, root: ET.Element) -> None:
             "hypervisor-cpu-compare",
             "/dev/stdin",
             "--error",
-            *args,
-            *(("--emulator", emulator) if emulator else ()),
+            *target_args,
+            *(("--emulator", target_emulator) if target_emulator else ()),
             input_text=ET.tostring(cpu, encoding="unicode"),
         )
     elif mode == "custom" and cpu.findall("feature"):
@@ -280,6 +406,22 @@ def destination_matches(root: ET.Element, expected: ET.Element) -> bool:
                 result.add((mac.get("address", "").lower(), kind, source.get(kind, "")))
         return result
 
+    def cdrom_sources(
+        config: ET.Element,
+    ) -> dict[str | None, tuple[tuple[str, str], ...]]:
+        result = {}
+        for disk in config.findall("./devices/disk"):
+            if disk.get("device", "disk") == "cdrom":
+                target = disk.find("target")
+                source = disk.find("source")
+                if (
+                    target is not None
+                    and source is not None
+                    and (len(source) or source.attrib)
+                ):
+                    result[target.get("dev")] = tuple(sorted(source.attrib.items()))
+        return result
+
     def nvram_path(config: ET.Element) -> str | None:
         nvram = config.find("./os/nvram")
         if nvram is None:
@@ -292,12 +434,18 @@ def destination_matches(root: ET.Element, expected: ET.Element) -> bool:
         and root.findtext("uuid") == expected.findtext("uuid")
         and interfaces(root) == interfaces(expected)
         and disks(root) == disks(expected)
+        and cdrom_sources(root) == cdrom_sources(expected)
         and nvram_path(root) == nvram_path(expected)
     )
 
 
 def image_files(
-    source: Host, target: Host, root: ET.Element, final: str
+    source: Host,
+    target: Host,
+    root: ET.Element,
+    final: str,
+    *,
+    eject_cdrom: bool = False,
 ) -> list[MoveFile]:
     files: list[MoveFile] = []
     targets: set[str] = set()
@@ -305,10 +453,14 @@ def image_files(
     for disk in root.findall("./devices/disk"):
         device = disk.get("device", "disk")
         path_element = disk.find("source")
-        if device == "cdrom" and (
-            path_element is None or not len(path_element) and not path_element.attrib
-        ):
-            continue
+        if device == "cdrom":
+            if eject_cdrom:
+                eject_cdrom_media(disk)
+                continue
+            if path_element is None or (
+                not len(path_element) and not path_element.attrib
+            ):
+                continue
         if (
             device != "disk"
             or disk.get("type") != "file"
@@ -317,8 +469,13 @@ def image_files(
             or disk.find(".//dataStore") is not None
             or disk.find(".//encryption") is not None
         ):
+            hint = (
+                " (pass --eject-cdrom to detach CD-ROM media)"
+                if device == "cdrom"
+                else ""
+            )
             raise MoveError(
-                f"Unsupported disk or media type: {device!r}, {disk.get('type')!r}"
+                f"Unsupported disk or media type: {device!r}, {disk.get('type')!r}{hint}"
             )
         backing = disk.find("backingStore")
         if backing is not None and (len(backing) or backing.attrib):
@@ -423,6 +580,11 @@ def build_plan(
     transfer_host: str,
     mappings: dict[tuple[str, str], str],
     transfer_timeout: int,
+    *,
+    allow_host_passthrough: bool = False,
+    eject_cdrom: bool = False,
+    machine_type: str | None = None,
+    emulator: str | None = None,
 ) -> MovePlan:
     SecurityValidator.validate_vm_name(name)
     source_id, target_id = source.identity(), target.identity()
@@ -478,9 +640,16 @@ def build_plan(
             f"{target.endpoint}: destination storage already exists at {final}"
         )
     check_conflicts(target, root)
-    check_hypervisor(source, target, root)
+    check_hypervisor(
+        source,
+        target,
+        root,
+        allow_host_passthrough=allow_host_passthrough,
+        machine_type=machine_type,
+        emulator=emulator,
+    )
     network_sources(target, root, mappings)
-    files = image_files(source, target, root, final)
+    files = image_files(source, target, root, final, eject_cdrom=eject_cdrom)
     available = free_bytes(target, directory)
     required = sum(max(4096, item.allocated) for item in files)
     if available < required:

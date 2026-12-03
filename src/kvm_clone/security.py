@@ -23,7 +23,7 @@ class SecurityValidator:
     """Security validation utilities."""
 
     # Valid patterns for various inputs
-    VM_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
+    VM_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$")
     HOSTNAME_PATTERN = re.compile(r"^[a-zA-Z0-9.-]+$")
     SNAPSHOT_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
 
@@ -47,9 +47,13 @@ class SecurityValidator:
         if len(name) > 64:
             raise ValidationError("VM name must be 64 characters or less")
 
-        if not SecurityValidator.VM_NAME_PATTERN.match(name):
+        if (
+            not SecurityValidator.VM_NAME_PATTERN.match(name)
+            or ".." in name
+            or name.endswith(".")
+        ):
             raise ValidationError(
-                "VM name can only contain letters, numbers, underscores, and hyphens"
+                "VM name can only contain letters, numbers, underscores, hyphens, and single interior dots, and cannot start with a dot or hyphen"
             )
 
         return name
